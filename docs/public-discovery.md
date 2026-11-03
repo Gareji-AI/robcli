@@ -65,6 +65,17 @@ configuration or sales/revenue is requested.
 the returned Universe is used; it need not equal that Universe's root Place.
 Returned detail/vote IDs and product Universe IDs, when present, must match.
 
+A present `games get` creator must be a positive signed-64-bit User/Group ID with
+an explicit `User` or `Group` namespace; the namespace is never inferred from the
+number, and a malformed creator stops the read before the votes request. A present
+pass creator follows the same rule. A documented null creator stays null.
+
+Continuation is command-specific and never cross-read: `games passes` projects
+`nextPageToken` only, and `games products` projects `nextPageCursor` only. The
+field belonging to the other route neither creates a continuation nor invalidates
+a valid page, and the opaque-token length/control bound is applied to the field
+that route owns.
+
 All requests reserve the existing shared budget **before sending**, using the
 same OS-local state and exclusive cross-process lock. Five attempts per run and
 rolling 60 seconds, minimum two-second reservations, 20-second timeout and

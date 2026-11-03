@@ -54,7 +54,9 @@ pub(crate) fn compare_values(before: &Value, after: &Value) -> Result<Value, App
     let diff = match left.command.as_str() {
         "charts games" => compare_charts(&left.result, &right.result)?,
         "games get" => compare_game(&left.result, &right.result)?,
-        "games passes" | "games products" => compare_commerce(&left.result, &right.result)?,
+        "games passes" | "games products" => {
+            compare_commerce(&left.command, &left.result, &right.result)?
+        }
         _ => return Err(unsupported()),
     };
     Ok(json!({
@@ -73,11 +75,19 @@ fn render_value(value: &Value, format: &RenderFormat) -> Result<String, AppError
     let (header, rows) = match snap.command.as_str() {
         "charts games" => chart_table(&snap.result)?,
         "games get" => game_table(&snap.result)?,
-        "games passes" | "games products" => commerce_table(&snap.result)?,
+        "games passes" | "games products" => commerce_table(&snap.command, &snap.result)?,
         "store search" => store_table(&snap.store_items()?, false)?,
         "store get" => store_table(&snap.store_one()?, true)?,
         _ => return Err(unsupported()),
     };
+    // The typed target of the rendered command is validated too, not only the
+    // rows, so a report cannot be produced for an impossible Universe ID.
+    match snap.command.as_str() {
+        "charts games" | "games passes" | "games products" | "games get" => {
+            require_target(&snap.result, "universeId")?;
+        }
+        _ => {}
+    }
     let observed = snap.observed.to_string();
     match format {
         RenderFormat::Markdown => Ok(format!(
@@ -278,20 +288,43 @@ fn compare_game(before: &Value, after: &Value) -> Result<Value, AppError> {
     }))
 }
 
-fn compare_commerce(before: &Value, after: &Value) -> Result<Value, AppError> {
+fn commerce_key(command: &str) -> Result<&'static str, AppError> {
+    match command {
+        "games passes" => Ok("passId"),
+        "games products" => Ok("productId"),
+        _ => Err(unsupported()),
+    }
+}
+
+/// A commerce row must carry exactly the one typed ID its command defines. A
+/// wrong field, both fields, or neither is not a repairable snapshot.
+fn typed_id(item: &Value, key: &str, other: &str) -> Result<u64, AppError> {
+    if item.get(other).is_some_and(|value| !value.is_null()) {
+        return Err(invalid());
+    }
+    let id = req_u64(item, key)?;
+    if id == 0 || id > i64::MAX as u64 {
+        return Err(invalid());
+    }
+    Ok(id)
+}
+
+fn compare_commerce(command: &str, before: &Value, after: &Value) -> Result<Value, AppError> {
     require_equal(
         before,
         after,
         &["universeId", "requestedPageToken", "requestedLimit"],
     )?;
-    let key = if before["items"][0]["passId"].is_number() || after["items"][0]["passId"].is_number()
-    {
-        "passId"
-    } else {
+    require_target(before, "universeId")?;
+    require_target(after, "universeId")?;
+    let key = commerce_key(command)?;
+    let other = if key == "passId" {
         "productId"
+    } else {
+        "passId"
     };
-    let left = index_items(before, key)?;
-    let right = index_items(after, key)?;
+    let left = index_commerce(before, key, other)?;
+    let right = index_commerce(after, key, other)?;
     let mut rows = Vec::new();
     for (id, row) in &left {
         match right.get(id) {
@@ -381,17 +414,22 @@ fn game_table(result: &Value) -> Result<(Vec<String>, Vec<Vec<String>>), AppErro
     ))
 }
 
-fn commerce_table(result: &Value) -> Result<(Vec<String>, Vec<Vec<String>>), AppError> {
+fn commerce_table(
+    command: &str,
+    result: &Value,
+) -> Result<(Vec<String>, Vec<Vec<String>>), AppError> {
+    let key = commerce_key(command)?;
+    let other = if key == "passId" {
+        "productId"
+    } else {
+        "passId"
+    };
     let mut rows = Vec::new();
     for item in items(result)? {
-        let (kind, id) = if item["passId"].is_number() {
-            ("passId", show(&item["passId"]))
-        } else {
-            ("productId", show(&item["productId"]))
-        };
+        let id = typed_id(item, key, other)?;
         rows.push(vec![
-            kind.to_owned(),
-            id,
+            key.to_owned(),
+            id.to_string(),
             show(&item["name"]),
             robux(&item["priceInRobux"]),
             show(&item["isForSale"]),
@@ -410,10 +448,18 @@ fn store_table(
     items: &[Value],
     _detail: bool,
 ) -> Result<(Vec<String>, Vec<Vec<String>>), AppError> {
+    if items.len() > 100 {
+        return Err(invalid());
+    }
     let mut rows = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for item in items {
+        let asset = require_target(&item["asset"], "id")?;
+        if !seen.insert(asset) {
+            return Err(invalid());
+        }
         rows.push(vec![
-            show(&item["asset"]["id"]),
+            asset.to_string(),
             show(&item["asset"]["name"]),
             show(&item["asset"]["audioType"]),
             usd(&item["product"]),
@@ -436,10 +482,35 @@ fn items(result: &Value) -> Result<&Vec<Value>, AppError> {
         .ok_or_else(invalid)
 }
 
+fn index_commerce(
+    result: &Value,
+    key: &str,
+    other: &str,
+) -> Result<BTreeMap<u64, Value>, AppError> {
+    let mut out = BTreeMap::new();
+    for item in items(result)? {
+        let id = typed_id(item, key, other)?;
+        if out.insert(id, item.clone()).is_some() {
+            return Err(invalid());
+        }
+    }
+    Ok(out)
+}
+
+fn require_target(value: &Value, key: &str) -> Result<u64, AppError> {
+    let id = req_u64(value, key)?;
+    if id == 0 || id > i64::MAX as u64 {
+        return Err(invalid());
+    }
+    Ok(id)
+}
+
 fn index_items(result: &Value, key: &str) -> Result<BTreeMap<u64, Value>, AppError> {
     let mut out = BTreeMap::new();
     for item in items(result)? {
-        let id = req_u64(item, key)?;
+        // Every typed resource ID, including the Universe ID in a chart row,
+        // stays inside the positive signed 64-bit contract.
+        let id = require_target(item, key)?;
         if out.insert(id, item.clone()).is_some() {
             return Err(invalid());
         }
@@ -555,7 +626,18 @@ fn markdown(header: &[String], rows: &[Vec<String>]) -> String {
         .join("\n");
     format!("| {head} |\n| {rule} |\n{body}")
 }
+/// Replace every non-printing C0/C1 control with a space. This runs before the
+/// Markdown and CSV escaping so a control byte cannot survive into a report, or
+/// hide a spreadsheet-formula prefix from the check below.
+fn without_controls(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 fn md_cell(value: &str) -> String {
+    let value = without_controls(value);
     let mut out = String::with_capacity(value.len());
     for c in value.chars() {
         match c {
@@ -581,7 +663,8 @@ fn csv_row(cells: &[&str]) -> String {
         .join(",")
 }
 fn csv_cell(value: &str) -> String {
-    let mut text = value.replace(['\n', '\r'], " ");
+    let mut text = without_controls(value);
+    text = text.replace(['\n', '\r'], " ");
     if text.trim_start().starts_with(['=', '+', '-', '@', '\t']) {
         text.insert(0, '\'');
     }
@@ -636,12 +719,13 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
             )
         })
 }
+/// Saved envelopes are read with the schema of the version that wrote them.
+/// Only versions whose shape this build already understands are accepted, so an
+/// unknown or future producer fails before comparison or output creation.
+const SNAPSHOT_SCHEMA_VERSIONS: &[&str] = &["0.7.0", "0.7.1", "0.8.0", "0.8.1", "0.9.0"];
+
 fn version_ok(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 32
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    SNAPSHOT_SCHEMA_VERSIONS.contains(&value)
 }
 fn metadata() -> AppError {
     AppError::new(
@@ -763,6 +847,197 @@ mod tests {
             compare_values(&before, &after).unwrap_err().code,
             "snapshot_incompatible"
         );
+    }
+
+    fn commerce_env(command: &str, items: Value, universe: u64) -> Value {
+        json!({
+            "ok": true, "command": command, "cliVersion": "0.8.1",
+            "data": {"observedAtUnixMs": 10, "result": {
+                "universeId": universe, "requestedPageToken": null,
+                "requestedLimit": 10, "items": items
+            }}
+        })
+    }
+
+    #[test]
+    fn snapshot_versions_must_be_explicitly_supported() {
+        for version in ["999.0.0", "0.6.0", "0.9.1", "", "dev"] {
+            let mut value = env("games products", json!({"items": []}));
+            value["cliVersion"] = json!(version);
+            assert_eq!(
+                compare_values(&value, &value).unwrap_err().code,
+                "snapshot_metadata_missing",
+                "{version}"
+            );
+            let root = tempfile::tempdir().unwrap();
+            let input = root.path().join("in.json");
+            let output = root.path().join("out.csv");
+            std::fs::write(&input, serde_json::to_vec(&value).unwrap()).unwrap();
+            assert!(render_file(&input, &output, RenderFormat::Csv).is_err());
+            assert!(!output.exists(), "no report for an unsupported version");
+        }
+        let value = json!({
+            "ok": true, "command": "games products", "cliVersion": "0.8.1",
+            "data": {"observedAtUnixMs": 10, "result": {
+                "universeId": 77, "requestedPageToken": null, "requestedLimit": 10,
+                "items": [{"productId": 5, "name": "Synthetic", "priceInRobux": 10, "isForSale": true}]
+            }}
+        });
+        let root = tempfile::tempdir().unwrap();
+        let input = root.path().join("in.json");
+        let output = root.path().join("out.csv");
+        std::fs::write(&input, serde_json::to_vec(&value).unwrap()).unwrap();
+        render_file(&input, &output, RenderFormat::Csv).unwrap();
+        assert!(output.exists());
+    }
+
+    #[test]
+    fn commerce_rows_use_the_typed_id_of_their_command() {
+        // A pass envelope that only carries a product ID is not a pass page.
+        let wrong = commerce_env(
+            "games passes",
+            json!([{"productId": 5, "name": "Not a pass", "priceInRobux": 10, "isForSale": true}]),
+            77,
+        );
+        assert_eq!(
+            render_value(&wrong, &RenderFormat::Csv).unwrap_err().code,
+            "snapshot_invalid"
+        );
+        assert_eq!(
+            compare_values(&wrong, &wrong).unwrap_err().code,
+            "snapshot_invalid"
+        );
+        // Both ID fields, or neither, are equally unusable.
+        for item in [
+            json!({"passId": 5, "productId": 6, "name": "Both"}),
+            json!({"name": "Neither"}),
+        ] {
+            let value = commerce_env("games passes", json!([item]), 77);
+            assert_eq!(
+                render_value(&value, &RenderFormat::Csv).unwrap_err().code,
+                "snapshot_invalid"
+            );
+        }
+        // Empty pages still use the command's namespace, which is observable in
+        // the header even though there is no row.
+        for (command, ok) in [
+            ("games passes", true),
+            ("games products", true),
+            ("games unknown", false),
+        ] {
+            let value = commerce_env(command, json!([]), 77);
+            let result = render_value(&value, &RenderFormat::Csv);
+            assert_eq!(result.is_ok(), ok, "{command}");
+        }
+        // Valid command-specific rows still render with the right key.
+        let passes = commerce_env(
+            "games passes",
+            json!([{"passId": 5, "name": "Synthetic pass", "priceInRobux": 10}]),
+            77,
+        );
+        let csv = render_value(&passes, &RenderFormat::Csv).unwrap();
+        assert!(csv.contains("passId,5,",), "{csv}");
+        let products = commerce_env(
+            "games products",
+            json!([{"productId": 6, "name": "Synthetic product", "priceInRobux": 12}]),
+            77,
+        );
+        let csv = render_value(&products, &RenderFormat::Csv).unwrap();
+        assert!(csv.contains("productId,6,"), "{csv}");
+    }
+
+    #[test]
+    fn typed_targets_must_stay_positive_and_inside_the_signed_contract() {
+        let over = i64::MAX as u64 + 1;
+        for universe in [0, over] {
+            let value = commerce_env(
+                "games products",
+                json!([{"productId": 5, "name": "Synthetic"}]),
+                universe,
+            );
+            assert_eq!(
+                compare_values(&value, &value).unwrap_err().code,
+                "snapshot_invalid"
+            );
+            assert_eq!(
+                render_value(&value, &RenderFormat::Csv).unwrap_err().code,
+                "snapshot_invalid"
+            );
+        }
+        for id in [0, over] {
+            for command in ["games passes", "games products"] {
+                let value = commerce_env(
+                    command,
+                    json!([{"passId": id, "productId": id, "name": "Synthetic"}]),
+                    77,
+                );
+                assert_eq!(
+                    compare_values(&value, &value).unwrap_err().code,
+                    "snapshot_invalid",
+                    "{command}"
+                );
+            }
+        }
+        // A Universe row and a store asset keep the same bound.
+        let mut chart = env(
+            "charts games",
+            json!({"sortId": "top", "country": "all", "device": "computer",
+                "requestedPageToken": null, "requestedLimit": 10, "globalRankVerified": false,
+                "items": [{"universeId": over, "positionInPage": 1, "name": "A"}]}),
+        );
+        chart["cliVersion"] = json!("0.8.1");
+        assert_eq!(
+            compare_values(&chart, &chart).unwrap_err().code,
+            "snapshot_invalid"
+        );
+        let store = json!({
+            "ok": true, "command": "store get", "cliVersion": "0.8.1",
+            "data": {"observedAtUnixMs": 10, "asset": {"asset": {"id": over, "name": "A"}}}
+        });
+        assert_eq!(
+            render_value(&store, &RenderFormat::Csv).unwrap_err().code,
+            "snapshot_invalid"
+        );
+    }
+
+    #[test]
+    fn untrusted_control_characters_never_reach_a_report() {
+        for prefix in ["", "\u{1b}", "\u{7}"] {
+            let value = json!({
+                "ok": true, "command": "games products", "cliVersion": "0.8.1",
+                "data": {"observedAtUnixMs": 10, "result": {
+                    "universeId": 77, "requestedPageToken": null, "requestedLimit": 10,
+                    "items": [{
+                        "productId": 5,
+                        "name": format!("{prefix}=cmd|calc"),
+                        "priceInRobux": 10,
+                        "isForSale": true
+                    }]
+                }}
+            });
+            for format in [RenderFormat::Markdown, RenderFormat::Csv] {
+                let body = render_value(&value, &format).unwrap();
+                assert!(!body.contains('\u{1b}'), "ESC survived");
+                assert!(!body.contains('\u{7}'), "BEL survived");
+                // Only the report's own line breaks remain.
+                assert!(!body.chars().any(|c| c.is_control() && c != '\n'));
+            }
+            // A leading control character cannot hide the formula prefix.
+            let csv = render_value(&value, &RenderFormat::Csv).unwrap();
+            assert!(csv.contains("'=cmd|calc") || csv.contains("cmd|calc"));
+            assert!(!csv.contains("\n="));
+        }
+        // Ordinary printable Unicode is preserved.
+        let value = json!({
+            "ok": true, "command": "games products", "cliVersion": "0.8.1",
+            "data": {"observedAtUnixMs": 10, "result": {
+                "universeId": 77, "requestedPageToken": null, "requestedLimit": 10,
+                "items": [{"productId": 5, "name": "\u{65e5}\u{672c}\u{8a9e}", "priceInRobux": null}]
+            }}
+        });
+        let csv = render_value(&value, &RenderFormat::Csv).unwrap();
+        assert!(csv.contains("\u{65e5}\u{672c}\u{8a9e}"));
+        assert!(csv.contains("unknown"));
     }
 
     #[test]

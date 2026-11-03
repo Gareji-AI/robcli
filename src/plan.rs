@@ -28,6 +28,12 @@ pub(crate) fn describe(cli: &Cli) -> Result<Value, AppError> {
         "routes": budget.routes,
         "browserPageLoads": budget.browser_pages,
         "csvClicks": budget.csv_clicks,
+        // Direct API attempts, controlled browser actions, and the CSV click all
+        // consume the same shared guard, so the totals are reported together.
+        "maximumSharedReservations": budget.attempts
+            + budget.place_extra
+            + budget.browser_pages
+            + budget.csv_clicks,
         "browserAssetsOutsideDirectCap": budget.browser_pages > 0,
         "requiredGates": required_gates(cli),
         "liveFlagPresent": cli.live,
@@ -447,7 +453,10 @@ fn budget(cli: &Cli) -> Result<Budget, AppError> {
                 "GET users.roblox.com/v1/users/authenticated",
                 "GET develop.roblox.com/v1/universes/{universeId}",
             ],
-            1,
+            // Non-interactive export navigates the seed page before injecting
+            // the cookie, then the analytics page. Interactive export omits the
+            // seed and navigates only once.
+            if *interactive_login { 1 } else { 2 },
             1,
         ),
         Command::Users {
@@ -600,6 +609,69 @@ mod tests {
             plan(&["rob", "apikey", "list", "--all", "--allow-csrf-handshake"])["maximumDirectApiAttempts"],
             5
         );
+    }
+
+    #[test]
+    fn analytics_plan_counts_every_controlled_reservation() {
+        let root = tempfile::tempdir().unwrap();
+        let output_path = root.path().join("out.csv");
+        let output_path = output_path.to_str().unwrap();
+        let url =
+            "https://create.roblox.com/dashboard/creations/experiences/77/analytics/retention";
+        // Non-interactive: identity, owner read, seed navigation, analytics
+        // navigation, and one CSV click exhaust the shared five-reservation cap.
+        let output = plan(&[
+            "rob",
+            "analytics",
+            "export",
+            "--url",
+            url,
+            "--chart",
+            "Day 1 retention",
+            "--output",
+            output_path,
+        ]);
+        assert_eq!(output["maximumDirectApiAttempts"], 2);
+        assert_eq!(output["browserPageLoads"], 2);
+        assert_eq!(output["csvClicks"], 1);
+        assert_eq!(output["maximumSharedReservations"], MAX_REQUESTS);
+        assert_eq!(output["sharedRunCap"], MAX_REQUESTS);
+        assert_eq!(output["executes"], false);
+        assert_eq!(output["trafficLockCreated"], false);
+
+        // Interactive: identity, manually authenticated identity, owner read,
+        // one analytics navigation, and one CSV click. No seed navigation.
+        let interactive = plan(&[
+            "rob",
+            "analytics",
+            "export",
+            "--url",
+            url,
+            "--chart",
+            "Day 1 retention",
+            "--output",
+            output_path,
+            "--interactive-login",
+        ]);
+        assert_eq!(interactive["maximumDirectApiAttempts"], 3);
+        assert_eq!(interactive["browserPageLoads"], 1);
+        assert_eq!(interactive["csvClicks"], 1);
+        assert_eq!(interactive["maximumSharedReservations"], MAX_REQUESTS);
+
+        // A whitespace-only chart title is rejected during offline preflight.
+        let cli = Cli::try_parse_from([
+            "rob",
+            "analytics",
+            "export",
+            "--url",
+            url,
+            "--chart",
+            "   ",
+            "--output",
+            output_path,
+        ])
+        .unwrap();
+        assert_eq!(describe(&cli).unwrap_err().code, "analytics_url_invalid");
     }
 
     #[test]

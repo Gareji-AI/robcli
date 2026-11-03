@@ -6,6 +6,11 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 use crate::error::AppError;
+
+/// The Games v2 `accessFilter` parameter is a published `int32` enum (1, 2, 4).
+/// `2` is the public-only filter; `Public` is not a wire value. The request
+/// constructor, the success output and `rob schema` all read this constant.
+pub(crate) const CREATION_ACCESS_FILTER: &str = "2";
 use crate::traffic::{Clock, TrafficGuard};
 use crate::transport::{Request, Transport};
 
@@ -529,13 +534,13 @@ impl<T: Transport> Social<T> {
         );
         page.append(&mut u)?;
         u.query_pairs_mut()
-            .append_pair("accessFilter", "2")
+            .append_pair("accessFilter", CREATION_ACCESS_FILTER)
             .append_pair("sortOrder", "Asc");
         let v: List<Game> = self.read(u, g)?;
         let mut out = paged(v, page.limit, |row| row.card(id, community), "universeId")?;
         out["ownerId"] = id.into();
         out["ownerType"] = if community { "Group" } else { "User" }.into();
-        out["accessFilter"] = "2".into();
+        out["accessFilter"] = CREATION_ACCESS_FILTER.into();
         out["allCreationsVerified"] = false.into();
         Ok(out)
     }

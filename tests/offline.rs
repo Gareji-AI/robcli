@@ -684,6 +684,240 @@ fn live_with_a_fake_profile_root_stops_before_transport() {
     }
 }
 
+#[test]
+fn parse_failures_keep_the_invoked_command_and_failure_class_without_echoing_values() {
+    let root = tempfile::tempdir().unwrap();
+    // (argv, expected command label, expected detail)
+    for (args, command, detail) in [
+        (
+            &["store", "search"][..],
+            "store search",
+            "missing required argument",
+        ),
+        (&["games", "get"], "games get", "missing required argument"),
+        (
+            &["gamse", "get", "--universe-id", "1"],
+            "parse",
+            "invalid subcommand",
+        ),
+        (
+            &["games", "get", "--universe", "1", "--nope"],
+            "games get",
+            "unknown argument",
+        ),
+        (
+            &["charts", "games", "--sort", "a", "--sort", "b"],
+            "charts games",
+            "conflicting arguments",
+        ),
+        (
+            &["experiences", "list", "--limit", "999"],
+            "experiences list",
+            "invalid value",
+        ),
+        (
+            &["users", "get", "--user", "abc"],
+            "users get",
+            "invalid value",
+        ),
+    ] {
+        let output = run(root.path(), args);
+        assert_eq!(output.status.code(), Some(64), "{args:?}");
+        let value = json(&output);
+        assert_eq!(value["command"], command, "{args:?}");
+        assert_eq!(value["error"]["code"], "invalid_arguments", "{args:?}");
+        assert_eq!(value["error"]["details"]["detail"], detail, "{args:?}");
+        // The five original repros are now distinguishable.
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("argv"));
+    }
+    // A supplied value is never echoed, including through a global option.
+    for args in [
+        &["--profile", "synthetic-secret-profile", "games", "get"][..],
+        &["users", "get", "--user", "synthetic-secret-value"],
+        &["gamse", "get", "synthetic-secret-value"],
+    ] {
+        let output = run(root.path(), args);
+        assert_eq!(output.status.code(), Some(64), "{args:?}");
+        let rendered = String::from_utf8_lossy(&output.stdout).to_string();
+        assert!(
+            !rendered.contains("synthetic-secret"),
+            "{args:?}: {rendered}"
+        );
+    }
+    // The plan wrapper keeps its own no-execution refusal.
+    let wrapped = run(root.path(), &["plan", "--", "gamse", "get"]);
+    assert_eq!(wrapped.status.code(), Some(64));
+    assert_eq!(json(&wrapped)["error"]["code"], "invalid_arguments");
+}
+
+#[test]
+fn schema_advertises_the_shipped_creation_filter_badge_page_and_intel_archive() {
+    let root = tempfile::tempdir().unwrap();
+    let schema = json(&run(root.path(), &["schema"]));
+    let data = &schema["data"];
+    // The published accessFilter is an int32 enum; `Public` is not a wire value.
+    assert_eq!(
+        data["publicSocial"]["creationAccessFilter"]["wireValue"],
+        "2"
+    );
+    assert_eq!(data["publicSocial"]["creationAccessFilter"]["public"], 2);
+    // Badge pages differ from the 30-item chart/music/pass/product families.
+    assert_eq!(data["publicDiscovery"]["maximumOutputPageSize"], 30);
+    assert_eq!(
+        data["publicDiscovery"]["badgePageSizes"],
+        serde_json::json!([10, 25, 50, 100])
+    );
+    assert_eq!(
+        data["publicDiscovery"]["maximumOutputPageSizeByCommand"]["games badges"],
+        100
+    );
+    assert_eq!(
+        data["publicDiscovery"]["maximumOutputPageSizeByCommand"]["charts games"],
+        30
+    );
+    // Every approved release target, including the Intel macOS archive.
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        data["releaseArchives"]["macosX86_64"],
+        format!("robcli-{version}-macos-x86_64.tar.gz")
+    );
+    for key in [
+        "windowsX86_64",
+        "linuxX86_64",
+        "macosAarch64",
+        "macosX86_64",
+    ] {
+        assert!(
+            data["releaseArchives"][key].is_string(),
+            "{key} must be advertised"
+        );
+    }
+    // The badge limit the schema advertises is the one the command accepts.
+    for limit in ["10", "25", "50", "100"] {
+        let planned = run(
+            root.path(),
+            &[
+                "plan",
+                "--",
+                "games",
+                "badges",
+                "--universe",
+                "77",
+                "--limit",
+                limit,
+            ],
+        );
+        assert_eq!(json(&planned)["ok"], true, "{limit}");
+    }
+    let rejected = run(
+        root.path(),
+        &[
+            "plan",
+            "--",
+            "games",
+            "badges",
+            "--universe",
+            "77",
+            "--limit",
+            "30",
+        ],
+    );
+    assert_ne!(json(&rejected)["ok"], true);
+}
+
+#[test]
+fn analytics_plan_counts_the_seed_navigation_before_any_browser_work() {
+    let root = tempfile::tempdir().unwrap();
+    let url = "https://create.roblox.com/dashboard/creations/experiences/77/analytics/retention";
+    let output = root.path().join("out.csv");
+    let output = output.to_str().unwrap();
+    let planned = run(
+        root.path(),
+        &[
+            "plan",
+            "--",
+            "analytics",
+            "export",
+            "--url",
+            url,
+            "--chart",
+            "Day 1 retention",
+            "--output",
+            output,
+        ],
+    );
+    let data = json(&planned);
+    assert_eq!(data["ok"], true);
+    assert_eq!(data["data"]["browserPageLoads"], 2);
+    assert_eq!(data["data"]["csvClicks"], 1);
+    assert_eq!(data["data"]["maximumDirectApiAttempts"], 2);
+    assert_eq!(data["data"]["maximumSharedReservations"], 5);
+    assert_eq!(data["data"]["trafficLockCreated"], false);
+    assert!(!root.path().join("out.csv").exists());
+    // A whitespace-only chart title fails the same offline preflight.
+    let blank = run(
+        root.path(),
+        &[
+            "plan",
+            "--",
+            "analytics",
+            "export",
+            "--url",
+            url,
+            "--chart",
+            "   ",
+            "--output",
+            output,
+        ],
+    );
+    assert_eq!(json(&blank)["error"]["code"], "analytics_url_invalid");
+    assert!(!root.path().join("out.csv").exists());
+}
+
+#[test]
+fn a_whitespace_chart_title_and_unreservable_csv_fail_before_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let url = "https://create.roblox.com/dashboard/creations/experiences/77/analytics/retention";
+    let blank = run(
+        root.path(),
+        &[
+            "--live",
+            "analytics",
+            "export",
+            "--url",
+            url,
+            "--chart",
+            "   ",
+            "--output",
+            "out.csv",
+            "--allow-browser-page-load",
+        ],
+    );
+    assert_eq!(blank.status.code(), Some(2));
+    assert_eq!(json(&blank)["error"]["code"], "analytics_url_invalid");
+    // A missing parent directory is a local failure, reported before traffic
+    // state or Firefox discovery created anything.
+    let unreservable = run(
+        root.path(),
+        &[
+            "--live",
+            "analytics",
+            "export",
+            "--url",
+            url,
+            "--chart",
+            "Day 1 retention",
+            "--output",
+            "missing-parent/out.csv",
+            "--allow-browser-page-load",
+        ],
+    );
+    let value = json(&unreservable);
+    assert_eq!(value["error"]["code"], "csv_output_unavailable");
+    assert!(!root.path().join("traffic.json").exists());
+    assert!(!root.path().join("missing-parent/out.csv").exists());
+}
+
 fn state_root(root: &Path) -> std::path::PathBuf {
     #[cfg(target_os = "windows")]
     {

@@ -42,14 +42,86 @@ struct State {
 struct Lock {
     file: Option<File>,
     path: PathBuf,
+    /// Owner marker this guard wrote. The pathname alone is not proof, because
+    /// the same user can rename or replace the file.
+    marker: Option<String>,
+    /// Exclusive guard that does not depend on the `live.lock` pathname.
+    /// Renaming or replacing `live.lock` therefore cannot admit a second guard.
+    exclusive: Option<Exclusive>,
+}
+
+fn busy() -> AppError {
+    AppError::new(
+        "live_probe_busy",
+        "A live-probe lock exists or cannot be acquired.",
+        "Only one probe may run. Do not automatically take over or remove a residual lock.",
+    )
+}
+
+/// Kernel-held exclusivity that does not depend on the `live.lock` pathname.
+///
+/// The guard is an OS-level lock on a separate file handle. The lock belongs to
+/// the open handle, not to the path, so renaming, unlinking or replacing
+/// `live.lock` cannot admit a second live guard: the next acquisition still has
+/// to take this kernel lock. A released lock leaves an empty file behind, which
+/// is not a takeover: the next run locks the same handle and proceeds.
+struct Exclusive {
+    file: File,
+    path: PathBuf,
+}
+
+impl Exclusive {
+    fn acquire(root: &Path) -> Result<Self, AppError> {
+        let path = root.join("live.guard");
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(|_| busy())?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { file, path }),
+            Err(_) => {
+                let _ = file.unlock();
+                Err(busy())
+            }
+        }
+    }
+}
+
+impl Drop for Exclusive {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+        // The emptied guard file is removed only when nothing else holds it. A
+        // failure to remove it is harmless: the kernel lock is already gone.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl Lock {
+    /// True only when the pathname still contains the exact marker this guard
+    /// wrote. A renamed, replaced or rewritten lock belongs to someone else.
+    fn still_owned(&self) -> bool {
+        let Some(marker) = self.marker.as_deref() else {
+            return false;
+        };
+        std::fs::read_to_string(&self.path).is_ok_and(|text| text == marker)
+    }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
+        // Never remove a lock this guard no longer owns. A renamed, replaced or
+        // rewritten pathname belongs to someone else; leave it in place so the
+        // next invocation fails closed instead of running concurrently.
+        if self.still_owned() {
+            let _ = std::fs::remove_file(&self.path);
+        }
         drop(self.file.take());
-        // Never remove a lock we did not successfully acquire. A failed removal
-        // leaves the next invocation blocked rather than triggering a takeover.
-        let _ = std::fs::remove_file(&self.path);
+        // Release the pathname-independent guard after the sentinel is removed.
+        drop(self.exclusive.take());
     }
 }
 
@@ -59,6 +131,18 @@ pub(crate) struct TrafficGuard<C: Clock> {
     starts: Vec<u64>,
     requests: usize,
     clock: C,
+}
+
+/// One unpredictable per-guard nonce. It is not a secret and is only used to
+/// prove a pathname still contains the marker this guard wrote.
+fn nonce() -> Result<String, AppError> {
+    let mut bytes = [0u8; 16];
+    let source = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| invalid_state())?
+        .as_nanos();
+    bytes.copy_from_slice(&source.to_le_bytes()[..16]);
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn invalid_state() -> AppError {
@@ -82,6 +166,9 @@ fn exhausted(retry_after_seconds: Option<u64>) -> AppError {
 impl<C: Clock> TrafficGuard<C> {
     pub fn acquire(root: &Path, clock: C) -> Result<Self, AppError> {
         std::fs::create_dir_all(root).map_err(|_| invalid_state())?;
+        // Take the pathname-independent guard before creating the sentinel, so a
+        // failed acquisition never leaves a `live.lock` this guard did not take.
+        let exclusive = Exclusive::acquire(root)?;
         let path = root.join("live.lock");
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -90,19 +177,24 @@ impl<C: Clock> TrafficGuard<C> {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(&path).map_err(|_| {
-            AppError::new(
-                "live_probe_busy",
-                "A live-probe lock exists or cannot be acquired.",
-                "Only one probe may run. Do not automatically take over or remove a residual lock.",
-            )
-        })?;
+        let file = options.open(&path).map_err(|_| busy())?;
+        // The owner marker carries an unpredictable nonce, so a replacement
+        // file cannot coincidentally match and be deleted by this guard.
+        let marker = format!("{} {}", std::process::id(), nonce()?);
         let mut lock = Lock {
             file: Some(file),
             path,
+            marker: None,
+            exclusive: Some(exclusive),
         };
-        writeln!(lock.file.as_mut().unwrap(), "{}", std::process::id())
+        lock.file
+            .as_mut()
+            .unwrap()
+            .write_all(marker.as_bytes())
+            .and_then(|()| lock.file.as_mut().unwrap().write_all(b"\n"))
+            .and_then(|()| lock.file.as_mut().unwrap().flush())
             .map_err(|_| invalid_state())?;
+        lock.marker = Some(format!("{marker}\n"));
 
         let now = clock.now_ms()?;
         let state_path = root.join("traffic.json");
@@ -275,6 +367,95 @@ pub(crate) mod tests {
         );
         drop(guard);
         assert!(!root.path().join("live.lock").exists());
+    }
+
+    #[test]
+    fn a_replaced_lock_path_never_allows_concurrency_or_deletes_the_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let first = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let held = root.path().join("live.lock");
+        // The same user renames the held pathname. On Windows the OS-level lock
+        // makes that rename itself fail closed; on Unix it succeeds, and the
+        // next acquisition must still not run concurrently.
+        let renamed = std::fs::rename(&held, root.path().join("old.lock"));
+        match renamed {
+            Ok(()) => {
+                let second = TrafficGuard::acquire(root.path(), FakeClock::default());
+                assert!(
+                    matches!(second, Err(ref error) if error.code == "live_probe_busy"),
+                    "a renamed held lock must not be replaceable"
+                );
+                drop(second);
+                let replacement = root.path().join("live.lock");
+                std::fs::write(&replacement, "replacement").unwrap();
+                drop(first);
+                assert_eq!(
+                    std::fs::read_to_string(&replacement).unwrap(),
+                    "replacement",
+                    "an old guard never deletes a replacement lock"
+                );
+            }
+            Err(_) => {
+                // Windows: the held handle cannot be renamed while locked. The
+                // lock stays exclusive and the guard still owns the pathname.
+                assert!(held.exists());
+                assert!(
+                    matches!(TrafficGuard::acquire(root.path(), FakeClock::default()), Err(error) if error.code == "live_probe_busy")
+                );
+                drop(first);
+                assert!(!held.exists(), "the owning guard cleans up its own lock");
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_guard_never_removes_a_lock_it_no_longer_owns() {
+        // Synthesize the replacement case without relying on rename semantics:
+        // a lock whose recorded identity no longer matches the pathname must
+        // not be deleted on drop, so the next invocation stays blocked.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("live.lock");
+        let exclusive = Exclusive::acquire(root.path()).unwrap();
+        std::fs::write(&path, "1").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let lock = Lock {
+            file: Some(file),
+            path: path.clone(),
+            marker: Some("synthetic-owner\n".to_owned()),
+            exclusive: Some(exclusive),
+        };
+        std::fs::write(&path, "2").unwrap();
+        drop(lock);
+        assert!(
+            path.exists(),
+            "a replaced lock is not the old guard's to delete"
+        );
+
+        // An unchanged pathname is still cleaned up.
+        std::fs::write(
+            &path,
+            "synthetic-owner
+",
+        )
+        .unwrap();
+        let exclusive = Exclusive::acquire(root.path()).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let lock = Lock {
+            file: Some(file),
+            path: path.clone(),
+            marker: Some("synthetic-owner\n".to_owned()),
+            exclusive: Some(exclusive),
+        };
+        drop(lock);
+        assert!(!path.exists());
     }
 
     #[test]

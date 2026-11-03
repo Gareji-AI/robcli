@@ -42,7 +42,8 @@ offline help/schema/link commands.
 
 Binary archives are separate from the crates.io package. The approved matrix is
 Windows x86_64 (`.zip`), Linux x86_64 (`.tar.gz`), macOS aarch64 (`.tar.gz`), and
-macOS x86_64 (`.tar.gz`). The Intel archive matters because Rokit validates the
+macOS x86_64 (`.tar.gz`). All four are built by the same workflow, and `rob schema`
+reports all four archive names. The Intel archive matters because Rokit validates the
 OS of a downloaded binary but not its architecture, so publishing only aarch64
 installs successfully on an Intel Mac and then fails to execute.
 Each archive contains only `rob` or `rob.exe`, `license-mit`, and `license-apache`.

@@ -77,7 +77,10 @@ impl ExportOptions {
                 "annotation" => value != "Benchmark",
                 _ => true,
             })
-            || chart.is_empty()
+            // A whitespace-only title cannot identify the selected chart, and
+            // the production script normalizes whitespace before matching.
+            // Valid nonblank Unicode titles keep their original content.
+            || chart.trim().is_empty()
             || chart.len() > 200
             || chart.chars().any(char::is_control)
         {
@@ -271,13 +274,16 @@ fn export_chart<C: Clock>(
     Ok(bytes)
 }
 
-struct CsvTarget {
-    file: File,
+/// An exclusively reserved, still-empty CSV destination. Reserving it before
+/// any credential, traffic, or browser work keeps a local output-path failure
+/// local, and `Drop` removes the incomplete file on every later failure.
+pub(crate) struct CsvTarget {
+    pub(crate) file: File,
     path: PathBuf,
     complete: bool,
 }
 impl CsvTarget {
-    fn reserve(path: &Path) -> Result<Self, AppError> {
+    pub(crate) fn reserve(path: &Path) -> Result<Self, AppError> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -306,14 +312,21 @@ impl Drop for CsvTarget {
     }
 }
 
+/// Reserve the CSV destination. Called after the explicit live and browser
+/// consent gates and before traffic state, Firefox/profile/cookie access,
+/// identity requests, or browser startup.
+pub(crate) fn reserve_csv(options: &ExportOptions) -> Result<CsvTarget, AppError> {
+    CsvTarget::reserve(&options.output)
+}
+
 pub(crate) fn export<C: Clock>(
     options: &ExportOptions,
     cookie: SessionCookie,
     driver_path: &Path,
     expected_user: u64,
     guard: &mut TrafficGuard<C>,
+    mut target: CsvTarget,
 ) -> Result<Value, AppError> {
-    let mut target = CsvTarget::reserve(&options.output)?;
     let downloads = tempfile::tempdir().map_err(|_| {
         browser_error(
             "browser_storage_failed",
@@ -356,6 +369,7 @@ pub(crate) fn export<C: Clock>(
             )
         })?;
     target.complete = true;
+    // `target` is the caller's reservation; marking it complete keeps the file.
     Ok(
         json!({ "chart": options.chart, "sourceUrl": options.url.as_str(), "output": options.output.to_string_lossy(), "bytes": bytes.len(),
         "universeId": options.universe, "groupId": options.group, "ownerVerified": true,
@@ -603,7 +617,9 @@ fn listener_pids(port: u16) -> Result<Vec<u32>, AppError> {
     let mut pids = Vec::new();
     for row in rows {
         let local_port = u16::from_be(row.dwLocalPort as u16);
-        if local_port == port && (row.dwLocalAddr == loopback || row.dwLocalAddr == 0) {
+        // `0.0.0.0` is a wildcard listener, not a loopback-only one. Only the
+        // exact IPv4 loopback address proves the requested local boundary.
+        if local_port == port && row.dwLocalAddr == loopback {
             pids.push(row.dwOwningPid);
         }
     }
@@ -639,14 +655,15 @@ fn listener_pids(port: u16) -> Result<Vec<u32>, AppError> {
             if parsed != port {
                 continue;
             }
+            // Only the exact loopback address counts. A wildcard bind is not a
+            // loopback-only listener and must not be accepted.
             let loopback = matches!(
                 addr,
                 "0100007F"
                     | "0000000000000000000000000100007F"
                     | "0000000000000000FFFF00000100007F"
             );
-            let any = matches!(addr, "00000000" | "00000000000000000000000000000000");
-            if !loopback && !any {
+            if !loopback {
                 continue;
             }
             let inode = fields[9];
@@ -1260,11 +1277,16 @@ if ([...document.querySelectorAll('iframe')].some(e => visible(e) && /captcha|ch
 if ([...document.querySelectorAll('[role="dialog"]')].some(e => visible(e) && /two.step|captcha|security verification|verification required|認証/i.test(e.textContent || ''))) return authSignal('verification_dialog');
 if (expected) {
   const target = new URL(expected);
-  const groups = new URLSearchParams(location.search).getAll('groupId');
+  const current = new URLSearchParams(location.search);
+  const groups = current.getAll('groupId');
+  const annotations = current.getAll('annotation');
   const selectedGroup = expectedGroup === undefined ? target.searchParams.get('groupId') : expectedGroup;
-  // groupId is a removable Dashboard context hint, not the ownership proof.
-  // Before any chart action Rust verifies the selected universe's owner via API.
-  if (location.pathname !== target.pathname || groups.length > 1 || (groups.length === 1 && groups[0] !== selectedGroup)) return {state:'wrong_target'};
+  // Every target check enforces the same bounded query contract as the offline
+  // validator: no unknown key, no duplicate key, and annotation absent or
+  // exactly one `Benchmark`. groupId stays a removable context hint because Rust
+  // verifies the selected universe owner through the API.
+  const unknownKey = [...current.keys()].some(key => key !== 'groupId' && key !== 'annotation');
+  if (location.pathname !== target.pathname || unknownKey || annotations.length > 1 || (annotations.length === 1 && annotations[0] !== 'Benchmark') || groups.length > 1 || (groups.length === 1 && groups[0] !== selectedGroup)) return {state:'wrong_target'};
 }
 if (phase === 'target-probe') return {state:'ready'};
 if (phase === 'menu-probe' || phase === 'download') {
@@ -1694,6 +1716,74 @@ mod tests {
             "csv_invalid"
         );
         assert_eq!(ui.collected, 1);
+    }
+
+    #[test]
+    fn whitespace_only_chart_title_is_rejected_offline() {
+        let root = tempfile::tempdir().unwrap();
+        let url =
+            "https://create.roblox.com/dashboard/creations/experiences/77/analytics/retention";
+        for chart in ["", "   ", "\t", "\u{3000}"] {
+            let result = ExportOptions::validate(url, chart, &root.path().join("new.csv"));
+            assert!(
+                matches!(result, Err(ref error) if error.code == "analytics_url_invalid"),
+                "{chart:?}"
+            );
+        }
+        // A legitimate nonblank Unicode title is preserved, not trimmed.
+        let title = "Day 1 retention \u{2014} \u{65e5}\u{672c}";
+        let options = ExportOptions::validate(url, title, &root.path().join("new.csv")).unwrap();
+        assert_eq!(options.chart, title);
+    }
+
+    #[test]
+    fn unreservable_destination_fails_before_credentials_or_browser_start() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("missing-parent/out.csv");
+        let options = ExportOptions::validate(
+            "https://create.roblox.com/dashboard/creations/experiences/77/analytics/retention",
+            "Day 1 retention",
+            &output,
+        )
+        .unwrap();
+        // The command-level validation accepts the path; the exclusive
+        // reservation is the first step of `export`, before driver startup.
+        assert!(
+            CsvTarget::reserve(&options.output).is_err(),
+            "an unreservable destination must fail the reservation"
+        );
+        assert!(!output.exists());
+    }
+
+    #[test]
+    fn reserved_csv_is_removed_on_every_later_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("out.csv");
+        {
+            let target = CsvTarget::reserve(&output).unwrap();
+            assert!(output.exists());
+            drop(target);
+        }
+        assert!(!output.exists(), "an incomplete reservation is cleaned up");
+    }
+
+    #[test]
+    fn wildcard_listener_is_not_loopback_owned() {
+        let loopback = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let loopback_port = loopback.local_addr().unwrap().port();
+        assert!(listener_owned_by(loopback_port, std::process::id()).unwrap());
+        let wildcard = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = wildcard.local_addr().unwrap().port();
+        assert!(
+            !listener_owned_by(port, std::process::id()).unwrap(),
+            "a wildcard bind must not be accepted as a loopback-only listener"
+        );
+        assert_eq!(
+            ensure_listener_owned(port, std::process::id())
+                .unwrap_err()
+                .code,
+            "driver_endpoint_unverified"
+        );
     }
 
     #[test]

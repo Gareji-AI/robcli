@@ -373,11 +373,63 @@ fn appearance_hint(kind: ItemKind, asset_type: Option<u32>, id: u64) -> Value {
     }
 }
 
+fn valid_id(id: u64) -> bool {
+    (1..=i64::MAX as u64).contains(&id)
+}
+
 impl Item {
+    /// A requested exact creator filter has to be answered by that same
+    /// namespace and ID. An unfiltered search keeps nullable metadata.
+    fn creator_matches(&self, query: &Search) -> Result<bool, AppError> {
+        let expected = match (query.creator_user, query.creator_group) {
+            (None, None) => return Ok(true),
+            (Some(id), None) => (1u32, id),
+            (None, Some(id)) => (2u32, id),
+            (Some(_), Some(_)) => return Ok(false),
+        };
+        let kind = match &self.creator_type {
+            Some(ApiEnum::Number(number)) => *number,
+            Some(ApiEnum::Name(name)) if name == "User" => 1,
+            Some(ApiEnum::Name(name)) if name == "Group" => 2,
+            Some(_) => return Ok(false),
+            None => return Ok(false),
+        };
+        Ok(kind == expected.0 && self.creator_target_id == Some(expected.1))
+    }
+
+    fn validate_nested(&self) -> Result<(), AppError> {
+        match self.creator_target_id {
+            None => {}
+            Some(id) if valid_id(id) => {}
+            Some(_) => return Err(bad_reply()),
+        }
+        if let Some(items) = &self.bundled_items {
+            if items.len() > 100 {
+                return Err(bad_reply());
+            }
+            for item in items {
+                if !valid_id(item.id) {
+                    return Err(bad_reply());
+                }
+                // A child ID must stay inside a known namespace; it is never
+                // coerced into an Asset.
+                match &item.kind {
+                    Some(ApiEnum::Name(name))
+                        if matches!(name.as_str(), "Asset" | "Bundle" | "UserOutfit") => {}
+                    Some(ApiEnum::Number(1 | 2)) => {}
+                    Some(_) => return Err(bad_reply()),
+                    None => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn project(self) -> Result<Value, AppError> {
         if self.id == 0 || self.id > i64::MAX as u64 || self.name.trim().is_empty() {
             return Err(bad_reply());
         }
+        self.validate_nested()?;
         let kind = self.item_type.item_kind()?;
         let mut card = links(kind, self.id)?;
         card["existsChecked"] = true.into();
@@ -464,6 +516,10 @@ impl<T: Transport> Avatar<T> {
             if !bundle_types.is_empty() && item.item_type.item_kind()? != ItemKind::Bundle {
                 return Err(bad_reply());
             }
+            if !item.creator_matches(query)? {
+                return Err(bad_reply());
+            }
+            item.validate_nested()?;
         }
         let cards: Vec<Value> = page
             .data
@@ -842,6 +898,125 @@ mod tests {
             }
             .selection()
             .is_err()
+        );
+    }
+
+    fn guarded() -> (tempfile::TempDir, crate::traffic::TrafficGuard<FakeClock>) {
+        let root = tempfile::tempdir().unwrap();
+        let guard =
+            crate::traffic::TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        (root, guard)
+    }
+
+    fn search_client(body: Value) -> Avatar<FakeTransport> {
+        Avatar::new(FakeTransport {
+            status: 200,
+            records: Vec::new(),
+            body,
+        })
+    }
+
+    fn filtered(user: Option<u64>, group: Option<u64>) -> Search {
+        Search {
+            kind: SearchType::Jacket,
+            query: "black".into(),
+            creator_user: user,
+            creator_group: group,
+            limit: 10,
+            ..Search::default()
+        }
+    }
+
+    #[test]
+    fn creator_filtered_avatar_search_rejects_a_different_creator() {
+        for (query, creator_type, target, ok) in [
+            (filtered(Some(77), None), json!(1), json!(77), true),
+            (filtered(Some(77), None), json!("User"), json!(77), true),
+            (filtered(Some(77), None), json!(1), json!(88), false),
+            (filtered(Some(77), None), json!(2), json!(77), false),
+            (filtered(Some(77), None), json!("Group"), json!(77), false),
+            (filtered(Some(77), None), Value::Null, json!(77), false),
+            (filtered(Some(77), None), json!(1), Value::Null, false),
+            (filtered(None, Some(42)), json!(2), json!(42), true),
+            (filtered(None, Some(42)), json!("Group"), json!(42), true),
+            (filtered(None, Some(42)), json!(1), json!(42), false),
+            (filtered(None, Some(42)), json!(2), json!(99), false),
+            // An unfiltered search keeps documented nullable creator metadata.
+            (filtered(None, None), Value::Null, Value::Null, true),
+        ] {
+            let (_root, mut guard) = guarded();
+            let mut client = search_client(json!({"data":[{
+                "id": 77,
+                "itemType": "Asset",
+                "name": "Synthetic Jacket",
+                "assetType": 67,
+                "creatorType": creator_type,
+                "creatorTargetId": target
+            }]}));
+            let result = client.search(&query, &mut guard);
+            assert_eq!(result.is_ok(), ok, "{query:?} {creator_type} {target}");
+            if !ok {
+                assert_eq!(result.unwrap_err().code, "avatar_response_invalid");
+            }
+            assert_eq!(client.transport.records.len(), 1);
+            assert_eq!(client.transport.records[0]["cookieAttached"], false);
+        }
+    }
+
+    #[test]
+    fn avatar_search_nested_ids_stay_inside_the_signed_contract() {
+        let max = i64::MAX as u64;
+        let over = max + 1;
+        for (child, ok) in [
+            (json!({"id": max, "type": "Asset", "assetType": 70}), true),
+            (json!({"id": over, "type": "Asset", "assetType": 70}), false),
+            (json!({"id": 0, "type": "Asset", "assetType": 70}), false),
+            (json!({"id": u64::MAX, "type": "UserOutfit"}), false),
+            (json!({"id": 5, "type": "UserOutfit"}), true),
+            (json!({"id": 5, "type": "Mystery"}), false),
+        ] {
+            let (_root, mut guard) = guarded();
+            let mut client = search_client(json!({"data":[{
+                "id": 77,
+                "itemType": "Bundle",
+                "name": "Synthetic Bundle",
+                "bundleType": 1,
+                "bundledItems": [child]
+            }]}));
+            let result = client.search(
+                &Search {
+                    kind: SearchType::Bundles,
+                    query: "shoes".into(),
+                    limit: 10,
+                    ..Search::default()
+                },
+                &mut guard,
+            );
+            assert_eq!(result.is_ok(), ok, "{child}");
+        }
+        for creator in [json!(max), json!(over), json!(0), json!(u64::MAX)] {
+            let (_root, mut guard) = guarded();
+            let mut client = search_client(json!({"data":[{
+                "id": 77,
+                "itemType": "Asset",
+                "name": "Synthetic Jacket",
+                "assetType": 67,
+                "creatorType": 1,
+                "creatorTargetId": creator
+            }]}));
+            let result = client.search(&filtered(None, None), &mut guard);
+            assert_eq!(result.is_ok(), creator == json!(max), "{creator}");
+        }
+        // A bundle returned by `avatar bundle` keeps the same distinction.
+        let (_root, mut guard) = guarded();
+        let mut client = search_client(json!({
+            "id": 77,
+            "name": "Synthetic Bundle",
+            "items": [{"id": over, "type": "Asset"}]
+        }));
+        assert_eq!(
+            client.bundle(77, &mut guard).unwrap_err().code,
+            "avatar_response_invalid"
         );
     }
 

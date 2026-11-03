@@ -437,6 +437,17 @@ struct Creator {
     #[serde(rename = "hasVerifiedBadge")]
     has_verified_badge: Option<bool>,
 }
+
+impl Creator {
+    /// A present creator stays a typed User/Group identity inside the signed
+    /// 64-bit contract. The namespace is never inferred from the number.
+    fn validate(&self) -> Result<(), AppError> {
+        if !valid_id(self.id) || !matches!(self.kind.as_deref(), Some("User" | "Group")) {
+            return Err(bad_reply());
+        }
+        Ok(())
+    }
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Votes {
@@ -466,6 +477,19 @@ struct PassCreator {
     creator_id: u64,
     creator_type: Option<String>,
     name: Option<String>,
+}
+
+impl PassCreator {
+    /// `creatorId` is a User or Community/Group ID selected by `creatorType`.
+    /// The namespace has to be present and the ID inside the signed contract.
+    fn validate(&self) -> Result<(), AppError> {
+        if !valid_id(self.creator_id)
+            || !matches!(self.creator_type.as_deref(), Some("User" | "Group"))
+        {
+            return Err(bad_reply());
+        }
+        Ok(())
+    }
 }
 #[derive(Deserialize)]
 struct Product {
@@ -593,6 +617,11 @@ impl<T: Transport> Discovery<T> {
         let restricted = g.is_content_restricted == Some(true);
         if !restricted && g.name.trim().is_empty() {
             return Err(bad_reply());
+        }
+        // Validate the creator before the votes request keeps the two-request
+        // maximum for a valid snapshot and stops a malformed row first.
+        if let Some(creator) = &g.creator {
+            creator.validate()?;
         }
         let v = self.read(games_url("/v1/games/votes", id), guard)?;
         // The provider marks this wrapper's data as a nullable array. Null means
@@ -795,6 +824,9 @@ impl<T: Transport> Discovery<T> {
                 if p.name.trim().is_empty() {
                     return Err(bad_reply());
                 }
+                if let Some(creator) = &p.creator {
+                    creator.validate()?;
+                }
                 (
                     p.id,
                     json!({"passId":p.id,"name":p.name,"priceInRobux":p.price,"userBasePriceInRobux":p.user_base_price_in_robux,
@@ -827,7 +859,15 @@ impl<T: Transport> Discovery<T> {
             }
             cards.push(card);
         }
-        let cursor = next(&v, "nextPageToken")?.or(next(&v, "nextPageCursor")?);
+        // Each route projects continuation from its own published field. A
+        // pass page reads only `nextPageToken`; a developer-product page reads
+        // only `nextPageCursor`. An unrelated field neither creates a
+        // continuation nor invalidates the page.
+        let cursor = if passes {
+            next(&v, "nextPageToken")?
+        } else {
+            next(&v, "nextPageCursor")?
+        };
         Ok(
             json!({"universeId":id,"requestedPlaceId":target.place,"items":cards,"nextPageToken":cursor,"hasMore":cursor.is_some(),
             "requestedPageToken":page.page_token,"requestedLimit":page.limit,
@@ -1414,6 +1454,159 @@ mod tests {
         );
         assert!(c.transport.records.is_empty());
     }
+    #[test]
+    fn game_snapshot_rejects_creator_ids_above_the_signed_contract() {
+        let max = i64::MAX as u64;
+        let over = max + 1;
+        for (id, kind, ok) in [
+            (max, json!("User"), true),
+            (max, json!("Group"), true),
+            (over, json!("User"), false),
+            (u64::MAX, json!("Group"), false),
+            (0, json!("User"), false),
+            (77, json!("Mystery"), false),
+            (77, json!("user"), false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut g = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+            let mut c = fake(vec![
+                json!({"data":[{
+                    "id":77,
+                    "rootPlaceId":88,
+                    "name":"Synthetic",
+                    "creator":{"id":id,"name":"Creator","type":kind}
+                }]}),
+                json!({"data":[{"id":77,"upVotes":1,"downVotes":0}]}),
+            ]);
+            let result = c.game(&target(), &mut g);
+            assert_eq!(result.is_ok(), ok, "{id} {kind}");
+            if !ok {
+                // The malformed details row stops before the votes request.
+                assert_eq!(result.unwrap_err().code, "discovery_response_invalid");
+                assert_eq!(c.transport.records.len(), 1);
+            } else {
+                assert_eq!(c.transport.records.len(), 2);
+            }
+        }
+        // A documented content-restricted row with no creator still projects.
+        let root = tempfile::tempdir().unwrap();
+        let mut g = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut c = fake(vec![
+            json!({"data":[{
+                "id":77,"rootPlaceId":88,"name":"","isContentRestricted":true,"creator":null
+            }]}),
+            json!({"data":null}),
+        ]);
+        assert!(c.game(&target(), &mut g).is_ok());
+    }
+
+    #[test]
+    fn pass_creators_use_the_signed_contract_and_a_real_namespace() {
+        let max = i64::MAX as u64;
+        let over = max + 1;
+        for (creator_id, creator_type, ok) in [
+            (max, json!("User"), true),
+            (max, json!("Group"), true),
+            (over, json!("User"), false),
+            (u64::MAX, json!("Group"), false),
+            (0, json!("User"), false),
+            (99, json!("Community"), false),
+            (99, Value::Null, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut g = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+            let mut c = fake(vec![json!({
+                "gamePasses": [{
+                    "id": 99,
+                    "name": "Synthetic",
+                    "creator": {
+                        "creatorId": creator_id,
+                        "creatorType": creator_type,
+                        "name": "Creator"
+                    }
+                }]
+            })]);
+            let result = c.commerce(&target(), &page(), true, &mut g);
+            assert_eq!(result.is_ok(), ok, "{creator_id} {creator_type}");
+            if !ok {
+                assert_eq!(result.unwrap_err().code, "discovery_response_invalid");
+            }
+            assert_eq!(c.transport.records.len(), 1);
+        }
+        // A documented null creator stays null.
+        let root = tempfile::tempdir().unwrap();
+        let mut g = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut c = fake(vec![
+            json!({"gamePasses":[{"id":99,"name":"Synthetic","creator":null}]}),
+        ]);
+        let v = c.commerce(&target(), &page(), true, &mut g).unwrap();
+        assert_eq!(v["items"][0]["creator"], Value::Null);
+    }
+
+    #[test]
+    fn game_passes_do_not_use_the_product_cursor_field() {
+        for (passes, reply, token, more) in [
+            (
+                true,
+                json!({"gamePasses": [], "nextPageCursor": "wrong-contract-field"}),
+                Value::Null,
+                false,
+            ),
+            (
+                true,
+                json!({"gamePasses": [], "nextPageToken": "pass-token"}),
+                json!("pass-token"),
+                true,
+            ),
+            (
+                true,
+                json!({"gamePasses": [], "nextPageToken": "pass-token", "nextPageCursor": "product-field"}),
+                json!("pass-token"),
+                true,
+            ),
+            (
+                true,
+                json!({"gamePasses": [], "nextPageToken": "pass-token", "nextPageCursor": {"malformed": true}}),
+                json!("pass-token"),
+                true,
+            ),
+            (true, json!({"gamePasses": []}), Value::Null, false),
+            (
+                false,
+                json!({"developerProducts": [], "nextPageCursor": "product-cursor"}),
+                json!("product-cursor"),
+                true,
+            ),
+            (
+                false,
+                json!({"developerProducts": [], "nextPageToken": "wrong-contract-field"}),
+                Value::Null,
+                false,
+            ),
+            (
+                false,
+                json!({"developerProducts": [], "nextPageCursor": "product-cursor", "nextPageToken": "pass-field"}),
+                json!("product-cursor"),
+                true,
+            ),
+            (false, json!({"developerProducts": []}), Value::Null, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut g = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+            let mut c = fake(vec![reply.clone()]);
+            let output = c.commerce(&target(), &page(), passes, &mut g).unwrap();
+            assert_eq!(output["nextPageToken"], token, "{reply}");
+            assert_eq!(output["hasMore"], more, "{reply}");
+            assert_eq!(c.transport.records.len(), 1);
+        }
+        // An empty pass page is still an empty pass page, not a product page.
+        let root = tempfile::tempdir().unwrap();
+        let mut g = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut c = fake(vec![json!({"gamePasses": []})]);
+        let output = c.commerce(&target(), &page(), true, &mut g).unwrap();
+        assert_eq!(output["items"].as_array().unwrap().len(), 0);
+    }
+
     #[test]
     fn explicit_page_tokens_are_encoded_once_not_used_as_urls_or_credentials() {
         let root = tempfile::tempdir().unwrap();

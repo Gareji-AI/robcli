@@ -64,9 +64,10 @@ impl Request {
             Some("users.roblox.com") => path == "/v1/users/authenticated" && url.query().is_none(),
             Some("groups.roblox.com") => groups_roles_request(&url),
             Some("develop.roblox.com") => {
+                // The published universe metadata route is anonymous. It is
+                // deliberately absent here so a session cookie can never reach it.
                 path == "/v1/user/universes"
                     || numeric("/v1/groups/", "/universes")
-                    || numeric("/v1/universes/", "")
                     || numeric("/v1/universes/", "/configuration")
             }
             _ => false,
@@ -77,6 +78,30 @@ impl Request {
         Ok(Self {
             url,
             cookie: Some(cookie),
+            method: Method::GET,
+            body: None,
+            csrf: None,
+        })
+    }
+
+    /// One anonymous universe-metadata read for the owner check. The published
+    /// contract declares this route with the anonymous security alternative, so
+    /// the Firefox session cookie is never attached to it.
+    pub fn universe_metadata(url: Url) -> Result<Self, AppError> {
+        Self::validate(&url)?;
+        let id = url
+            .path()
+            .strip_prefix("/v1/universes/")
+            .and_then(|id| id.parse::<u64>().ok());
+        if url.host_str() != Some("develop.roblox.com")
+            || url.query().is_some()
+            || !id.is_some_and(|id| id > 0 && id <= i64::MAX as u64)
+        {
+            return Err(blocked());
+        }
+        Ok(Self {
+            url,
+            cookie: None,
             method: Method::GET,
             body: None,
             csrf: None,
@@ -417,8 +442,8 @@ impl Request {
             ("includeNotificationPreferences", "false"),
             ("discoveryType", "0"),
             // The published contract declares accessFilter as an int32 enum
-            // (1, 2, 4); 2 is the public-only filter.
-            ("accessFilter", "2"),
+            // (1, 2, 4); the public-only filter is the shared constant.
+            ("accessFilter", crate::social::CREATION_ACCESS_FILTER),
             ("sortOrder", "Asc"),
         ] {
             if keys.contains(&key) && !pairs.iter().any(|(k, v)| k == key && v == expected) {
@@ -787,5 +812,34 @@ mod tests {
             false
         );
         assert!(Request::new(bundle, header).is_err());
+    }
+
+    #[test]
+    fn public_universe_metadata_does_not_attach_the_session_cookie() {
+        let url = Url::parse("https://develop.roblox.com/v1/universes/77").unwrap();
+        let request = Request::universe_metadata(url.clone()).unwrap();
+        assert_eq!(request.snapshot()["cookieAttached"], false);
+        assert_eq!(request.snapshot()["csrfAttached"], false);
+        // The session-backed constructor can no longer address this route.
+        assert!(Request::new(url, SessionCookie::synthetic().header().unwrap()).is_err());
+        // Session-backed reads keep the cookie.
+        for url in [
+            "https://users.roblox.com/v1/users/authenticated",
+            "https://develop.roblox.com/v1/universes/77/configuration",
+        ] {
+            let request = Request::new(
+                Url::parse(url).unwrap(),
+                SessionCookie::synthetic().header().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(request.snapshot()["cookieAttached"], true, "{url}");
+        }
+        for url in [
+            "https://develop.roblox.com/v1/universes/77?token=private",
+            "https://develop.roblox.com/v1/universes/0",
+            "https://develop.roblox.com/v1/universes/9223372036854775808",
+        ] {
+            assert!(Request::universe_metadata(Url::parse(url).unwrap()).is_err());
+        }
     }
 }

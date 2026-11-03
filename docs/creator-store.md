@@ -69,7 +69,21 @@ a null name is projected with `asset.name: null` instead of failing the response
 Invalid or out-of-range asset IDs, and a detail ID that differs from the
 requested one, still fail.
 `purchasePrice.quantity` is preserved as `significand` and `exponent`; no invented
-currency conversion is applied.
+currency conversion is applied. The published `Decimal` documents an omitted
+exponent as `0` (`{ "significand": 17 }`), so a present quantity without
+`exponent` is accepted as exponent `0`. Explicit zero, positive and negative
+exponents are kept unchanged, and a wrong-typed decimal field still fails.
+
+Every present search-result `assetTypeId` must match the requested
+`searchCategoryType` (Audio `3`, Place `9`, Model `10`, Decal `13`, Plugin `38`,
+MeshPart `40`, Video `62`, FontFamily `73`). The contract marks `assetTypeId`
+nullable, so absent type metadata stays unknown rather than being invented or
+fetched with a detail request. A present `creator.userId`/`creator.groupId` must
+match an explicitly requested `--creator-user`/`--creator-group`; the opposite
+namespace, a different ID or a missing creator invalidates the page. An
+unfiltered search keeps the documented nullable creator metadata. Every present
+nested `meshId`, `textureId`, preview Asset ID and creator ID stays a positive
+signed 64-bit value; an out-of-range value invalidates the response.
 
 Store/preview-page URLs are built from the validated asset ID at
 `https://create.roblox.com/store/asset/{id}`. `rbxassetid://{id}` is an identifier,

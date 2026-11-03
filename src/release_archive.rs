@@ -8,13 +8,16 @@ pub(crate) fn archive_name(version: &str, os: &str, arch: &str) -> Result<String
         || version.contains("..")
         || !matches!(
             (os, arch),
-            ("windows", "x86_64") | ("linux", "x86_64") | ("macos", "aarch64")
+            ("windows", "x86_64")
+                | ("linux", "x86_64")
+                | ("macos", "aarch64")
+                | ("macos", "x86_64")
         )
     {
         return Err(AppError::new(
             "archive_name_invalid",
             "The release archive name is outside the approved target matrix.",
-            "Use windows/x86_64, linux/x86_64, or macos/aarch64 and a plain numeric version.",
+            "Use windows/x86_64, linux/x86_64, macos/aarch64, or macos/x86_64 and a plain numeric version.",
         ));
     }
     let ext = if os == "windows" { "zip" } else { "tar.gz" };
@@ -28,7 +31,7 @@ pub(crate) fn members(os: &str) -> Result<[&'static str; 3], AppError> {
         _ => Err(AppError::new(
             "archive_name_invalid",
             "The release archive name is outside the approved target matrix.",
-            "Use windows/x86_64, linux/x86_64, or macos/aarch64 and a plain numeric version.",
+            "Use windows/x86_64, linux/x86_64, macos/aarch64, or macos/x86_64 and a plain numeric version.",
         )),
     }
 }
@@ -59,7 +62,11 @@ mod tests {
             archive_name("0.7.0", "macos", "aarch64").unwrap(),
             "robcli-0.7.0-macos-aarch64.tar.gz"
         );
-        assert!(archive_name("0.7.0", "macos", "x86_64").is_err());
+        assert_eq!(
+            archive_name("0.8.1", "macos", "x86_64").unwrap(),
+            "robcli-0.8.1-macos-x86_64.tar.gz"
+        );
+        assert!(archive_name("0.8.1", "macos", "arm64").is_err());
         assert!(archive_name("0.7.0-dev", "linux", "x86_64").is_err());
         accept_members("linux", &["rob", "license-mit", "license-apache"]).unwrap();
         assert!(

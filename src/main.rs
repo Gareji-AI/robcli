@@ -345,6 +345,7 @@ fn run(cli: Cli) -> Result<Value, AppError> {
         let windows_archive = release_archive::archive_name(version, "windows", "x86_64")?;
         let linux_archive = release_archive::archive_name(version, "linux", "x86_64")?;
         let macos_archive = release_archive::archive_name(version, "macos", "aarch64")?;
+        let macos_intel_archive = release_archive::archive_name(version, "macos", "x86_64")?;
         release_archive::accept_members("windows", &["rob.exe", "license-mit", "license-apache"])?;
         release_archive::accept_members("linux", &["rob", "license-mit", "license-apache"])?;
         release_archive::accept_members("macos", &["rob", "license-mit", "license-apache"])?;
@@ -378,7 +379,13 @@ fn run(cli: Cli) -> Result<Value, AppError> {
                 "avatarCatalog": { "alias": "catalog", "maximumPageSize":30,"automaticPagination":false,"detailFanout":false,
                     "assetAndBundleIdsAreDistinct":true,"appearanceHints":"HumanoidDescription properties or SetAccessories metadata only; not applied or Studio-verified",
                     "ownershipVerified":false,"purchase":false,"accountAvatarChanged":false },
-                "publicDiscovery": { "gamesAlias":"places","maximumOutputPageSize":30,"automaticPagination":false,"detailFanout":false,
+                "publicDiscovery": { "gamesAlias":"places","maximumOutputPageSize":30,
+                    // Per-family limits: the badge page is published as 100, the
+                    // chart/music/pass/product families cap at 30.
+                    "maximumOutputPageSizeByCommand": { "charts sorts": 30, "charts games": 30, "charts music": 30,
+                        "games get": 1, "games music": 30, "games passes": 30, "games products": 30,
+                        "games badges": 100, "games icon": 1, "games thumbnails": 10 },
+                    "badgePageSizes": [10, 25, 50, 100], "automaticPagination":false,"detailFanout":false,
                     "placeAndUniverseIdsAreDistinct":true,"playingScope":"universe snapshot, not one subplace/server",
                     "gameDetailRequests":2,"placeResolutionExtraRequests":1,"music":"reported licensed Top Songs, not all BGM or live now-playing",
                     "icon":"one GET thumbnails.roblox.com/v1/games/icons; targetId is the Universe; image bytes not downloaded",
@@ -391,9 +398,14 @@ fn run(cli: Cli) -> Result<Value, AppError> {
                     "discoverySemantics": "Published enum 0 only. Not locked communities, notification preferences, or every discovery type." },
                 "publicSocial": { "userAliases":["profile","profiles"],"communityAlias":"community","communityIdsAreApiGroupIds":true,
                     "maximumPageSize":25,"pageSizes":[10,25],"maximumLocalUnpagedOutput":25,"automaticPagination":false,"detailFanout":false,
-                    "includePrivateRoles":false,"creationAccessFilter":"Public","memberRosterHarvest":false,"socialWrites":false,
+                    "includePrivateRoles":false,
+                    // The published contract declares accessFilter as an int32
+                    // enum (1, 2, 4); 2 is public-only. `Public` is not a wire value.
+                    "creationAccessFilter": { "public": 2, "wireValue": social::CREATION_ACCESS_FILTER, "sortOrder": "Asc" },
+                    "memberRosterHarvest":false,"socialWrites":false,
                     "identityOrManagementPermissionsVerified":false },
                 "releaseArchives": { "windowsX86_64": windows_archive, "linuxX86_64": linux_archive, "macosAarch64": macos_archive,
+                    "macosX86_64": macos_intel_archive,
                     "members": ["binary", "license-mit", "license-apache"], "signed": false, "notarized": false,
                     "checksumIsPublisherIdentity": false, "publishJob": "workflow_dispatch publish=true on an existing tag only" },
                 "scope": "Session-backed Dashboard and explicitly anonymous users/communities/charts/games/Store/avatar discovery. API-key/OAuth authentication stays separate in rbxoc."
@@ -602,6 +614,14 @@ fn run(cli: Cli) -> Result<Value, AppError> {
             "Review the browser-export limits and add --allow-browser-page-load only for one authorized export. No browser, credential lookup, or API request was started.",
         ));
     }
+    // The CSV destination is reserved here: after the explicit live and
+    // browser-consent gates, but before traffic state, Firefox/profile/cookie
+    // access, identity requests, or browser startup. An unreservable local path
+    // therefore fails without touching a credential or sending a request.
+    let mut csv_target = match &export_options {
+        Some(options) => Some(browser::reserve_csv(options)?),
+        None => None,
+    };
     let locations = auth::Locations::discover()?;
     let browser_driver = if let Command::Analytics {
         command: AnalyticsCommand::Export { driver, .. },
@@ -654,6 +674,13 @@ fn run(cli: Cli) -> Result<Value, AppError> {
             browser_driver.as_ref().unwrap(),
             user_id,
             &mut guard,
+            csv_target.take().ok_or_else(|| {
+                AppError::new(
+                    "csv_output_unavailable",
+                    "The CSV destination was not reserved for this export.",
+                    "Stop. No browser or credential was used for an unreserved export.",
+                )
+            })?,
         )?;
         return Ok(success(
             command,
@@ -766,7 +793,7 @@ fn run(cli: Cli) -> Result<Value, AppError> {
         };
         let collection = match group {
             Some(id) => api.group_experiences(id, options, &mut guard)?,
-            None => api.experiences(options, &mut guard)?,
+            None => api.experiences(options, user_id, &mut guard)?,
         };
         data["collection"] = serde_json::to_value(collection).map_err(|_| {
             AppError::new(
@@ -793,6 +820,107 @@ fn run(cli: Cli) -> Result<Value, AppError> {
             "Stop; no success is claimed for an unhandled command.",
         )),
     }
+}
+
+/// Recover the invoked command path from argv using this CLI's own definition.
+///
+/// Only tokens that match a declared subcommand name are consumed, so a supplied
+/// value is never reported. Global options that take a value are skipped with
+/// their value, and any other token ends the walk.
+fn invoked_label() -> String {
+    use clap::CommandFactory;
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .collect();
+    let mut current = Cli::command();
+    let mut parts: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < argv.len() {
+        let token = &argv[index];
+        index += 1;
+        if token == "--profile" {
+            // A global option value is never a subcommand.
+            index += 1;
+            continue;
+        }
+        if token.starts_with('-') {
+            continue;
+        }
+        match current.find_subcommand(token) {
+            Some(subcommand) => {
+                parts.push(subcommand.get_name().to_owned());
+                current = subcommand.clone();
+            }
+            // Either a value or an unknown token: stop without reporting it.
+            None => break,
+        }
+    }
+    if parts.is_empty() {
+        "parse".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// The argument name clap reports for a structural failure. It comes from the
+/// CLI definition, never from argv, and is validated again before use.
+fn argument_name(error: &clap::Error) -> Option<&str> {
+    let kind = error.kind();
+    if !matches!(
+        kind,
+        ErrorKind::MissingRequiredArgument
+            | ErrorKind::ArgumentConflict
+            | ErrorKind::ValueValidation
+    ) {
+        return None;
+    }
+    let name = error
+        .context()
+        .find_map(|(kind, value)| match (kind, value) {
+            (clap::error::ContextKind::InvalidArg, clap::error::ContextValue::String(text)) => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })?;
+    let trimmed = name.trim_start_matches('-');
+    (!trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    .then_some(trimmed)
+}
+
+/// Classify one clap parse failure without echoing any supplied value. Only the
+/// fixed failure class, the invoked leaf, and where it is structural the
+/// argument name are reported.
+fn parse_failure(clap_error: &clap::Error) -> Value {
+    let detail = match clap_error.kind() {
+        ErrorKind::MissingRequiredArgument => "missing required argument",
+        ErrorKind::UnknownArgument => "unknown argument",
+        ErrorKind::InvalidSubcommand => "invalid subcommand",
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation => "invalid value",
+        ErrorKind::TooManyValues => "too many values",
+        ErrorKind::TooFewValues | ErrorKind::WrongNumberOfValues => "wrong number of values",
+        ErrorKind::ArgumentConflict => "conflicting arguments",
+        ErrorKind::MissingSubcommand => "missing subcommand",
+        ErrorKind::NoEquals => "missing `=` for a long argument",
+        ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => "missing argument or subcommand",
+        _ => "invalid arguments",
+    };
+    let mut error = AppError::new(
+        "invalid_arguments",
+        "Invalid arguments.",
+        "Run rob --help. Argument values, API keys and raw cookies are never echoed.",
+    );
+    error.exit_code = 64;
+    let mut details = json!({ "detail": detail });
+    if let Some(name) = argument_name(clap_error) {
+        details["argument"] = json!(name);
+    }
+    error.details = Some(details);
+    failure(&invoked_label(), &error)
 }
 
 fn emit(value: &Value) -> bool {
@@ -823,15 +951,12 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             };
         }
-        Err(_) => {
-            // Clap's raw diagnostics can echo supplied argument values. Never print them.
-            let mut error = AppError::new(
-                "invalid_arguments",
-                "Invalid arguments.",
-                "Run rob --help. API keys and raw cookies are not accepted as arguments.",
-            );
-            error.exit_code = 64;
-            return status_after_emit(emit(&failure("parse", &error)), 64);
+        Err(error) => {
+            // Clap's rendered diagnostics quote the offending argv token, which
+            // can be a secret. Never print them. `kind()`, `context()` and the
+            // usage line carry no supplied value, so the failure stays
+            // distinguishable while the no-echo guarantee holds.
+            return status_after_emit(emit(&parse_failure(&error)), 64);
         }
     };
     let command = cli.command.label();

@@ -144,7 +144,7 @@ to set up. Pin it next to the rest of the Roblox toolchain:
 # rokit.toml
 [tools]
 rojo = "rojo-rbx/rojo@7.7.1"
-rob = "Gareji-AI/robcli@0.8.0"
+rob = "Gareji-AI/robcli@0.9.0"
 ```
 
 ```bash
@@ -189,9 +189,8 @@ cargo install --path . --locked
 
 Download one approved archive and its `.sha256` file for the same version:
 Windows x86_64 `.zip`, Linux x86_64 `.tar.gz`, macOS aarch64 `.tar.gz`, or
-macOS x86_64 `.tar.gz`. The Intel archive was added after `0.8.0` and is being
-backfilled onto it; until that lands, use the source build for Intel Macs on
-exactly `0.8.0`.
+macOS x86_64 `.tar.gz`. All four targets are published for every release, and
+`rob schema` reports the same four archive names.
 Compare the SHA-256 digest before extracting. A match checks the bytes only.
 It does not prove publisher identity, and these archives are not signed or
 notarized. The archive contains `rob` or `rob.exe` plus `license-mit` and
@@ -294,7 +293,7 @@ rob compare --before before.json --after after.json
 rob report --input saved.json --output card.md --format markdown
 ```
 
-`doctor` reports whether Firefox and geckodriver exist. It does not return paths, open a cookie database, or read traffic state. `plan` counts the direct API attempts a command would make and does not run it, even when the outer command has `--live`. `compare` and `report` accept only a successful envelope from this CLI that already stores `cliVersion` and `observedAtUnixMs`. Older saved JSON is rejected rather than backfilled.
+`doctor` reports whether Firefox and geckodriver exist. It does not return paths, open a cookie database, or read traffic state. `plan` counts the direct API attempts a command would make and does not run it, even when the outer command has `--live`. `compare` and `report` accept only a successful envelope from this CLI that already stores a supported `cliVersion` and `observedAtUnixMs`. A version outside the explicitly supported snapshot list (for example `999.0.0`) is rejected before comparison or output creation, so an unknown schema is never interpreted. Older saved JSON is rejected rather than backfilled. Report text neutralizes non-printing control characters before Markdown/CSV escaping, and `compare`/`report` select the typed ID namespace from the saved `command` (`passId` for `games passes`, `productId` for `games products`).
 
 ### Public images, badges, and bundle details
 

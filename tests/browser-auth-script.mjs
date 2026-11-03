@@ -99,3 +99,61 @@ test('canonical benchmark URL may omit the group hint while keeping the same uni
   const expected = 'https://create.roblox.com/dashboard/creations/experiences/77/analytics/retention?groupId=42';
   assert.deepEqual(probe({ expected, search: '?annotation=Benchmark' }), { state: 'waiting' });
 });
+
+function targetProbe({ expected, expectedGroup = null, search = '' }) {
+  const context = vm.createContext({
+    args: ['Day 1 retention', 'target-probe', expected, expectedGroup],
+    location: { origin: 'https://create.roblox.com', pathname: '/dashboard/creations/experiences/77/analytics/retention', search },
+    URL,
+    URLSearchParams,
+    document: { querySelectorAll: () => [] },
+    getComputedStyle: element => ({ visibility: element.visibility ?? 'visible' }),
+  });
+  return JSON.parse(JSON.stringify(script.runInContext(context, { timeout: 1000 })));
+}
+
+test('target probe enforces the same bounded query contract as the validator', () => {
+  const expected =
+    'https://create.roblox.com/dashboard/creations/experiences/77/analytics/retention?annotation=Benchmark';
+  // A matching Benchmark annotation and an omitted matching group hint are fine.
+  assert.deepEqual(targetProbe({ expected, search: '?annotation=Benchmark' }), { state: 'ready' });
+  const withGroup =
+    'https://create.roblox.com/dashboard/creations/experiences/77/analytics/retention?groupId=42';
+  assert.deepEqual(targetProbe({ expected: withGroup, search: '?annotation=Benchmark' }), {
+    state: 'ready',
+  });
+  // An absent annotation is also inside the contract.
+  assert.deepEqual(targetProbe({ expected, search: '' }), { state: 'ready' });
+  for (const search of [
+    '?annotation=Other',
+    '?annotation=Benchmark&annotation=Other',
+    '?unexpected=private',
+    '?annotation=Benchmark&unexpected=private',
+  ]) {
+    const result = targetProbe({ expected, search });
+    assert.equal(result.state, 'wrong_target', search);
+    assert.ok(!JSON.stringify(result).includes('unexpected'));
+    assert.ok(!JSON.stringify(result).includes('Other'));
+  }
+});
+
+test('every target phase rechecks the query, not only the first probe', () => {
+  const expected =
+    'https://create.roblox.com/dashboard/creations/experiences/77/analytics/retention?annotation=Benchmark';
+  for (const phase of ['probe', 'menu', 'menu-probe', 'download']) {
+    const context = vm.createContext({
+      args: ['Day 1 retention', phase, expected, null],
+      location: {
+        origin: 'https://create.roblox.com',
+        pathname: '/dashboard/creations/experiences/77/analytics/retention',
+        search: '?unexpected=private',
+      },
+      URL,
+      URLSearchParams,
+      document: { querySelectorAll: () => [] },
+      getComputedStyle: () => ({ visibility: 'visible' }),
+    });
+    const result = JSON.parse(JSON.stringify(script.runInContext(context, { timeout: 1000 })));
+    assert.equal(result.state, 'wrong_target', phase);
+  }
+});

@@ -24,6 +24,8 @@ struct Universe {
     root_place_id: Option<u64>,
     is_active: Option<bool>,
     privacy_type: Option<String>,
+    creator_type: Option<serde_json::Value>,
+    creator_target_id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,6 +88,109 @@ pub(crate) struct ListOptions<'a> {
     pub limit: &'a str,
 }
 
+/// Validate one allowlisted configuration field against the published
+/// `UniverseSettingsResponse` type. A wrong type, a nested object, or an
+/// unsupported enum value stops the read instead of being echoed.
+fn settings_field(key: &str, value: &serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    const ENUM_INT32: &[u32] = &[0, 1, 2, 3, 4];
+    let enum_in = |allowed: &[u32]| -> Option<Value> {
+        let number = value.as_u64()?;
+        let number = u32::try_from(number).ok()?;
+        allowed.contains(&number).then(|| Value::from(number))
+    };
+    let integer = || -> Option<Value> {
+        let number = value.as_i64()?;
+        Some(Value::from(number))
+    };
+    let boolean = || value.as_bool().map(Value::from);
+    let string = || value.as_str().map(|text| Value::from(text.to_owned()));
+    let id = || -> Option<Value> {
+        let number = value.as_u64()?;
+        valid_id(number).then(|| Value::from(number))
+    };
+    let device_list = || -> Option<Value> {
+        let items = value.as_array()?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let number = u32::try_from(item.as_u64()?).ok()?;
+            if !(1..=6).contains(&number) {
+                return None;
+            }
+            out.push(Value::from(number));
+        }
+        Some(Value::Array(out))
+    };
+    let audience_list = || -> Option<Value> {
+        let items = value.as_array()?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let number = u32::try_from(item.as_u64()?).ok()?;
+            if !ENUM_INT32.contains(&number) {
+                return None;
+            }
+            out.push(Value::from(number));
+        }
+        Some(Value::Array(out))
+    };
+    match key {
+        "id" => id(),
+        "name" | "promotionalText" | "privacyType" => string(),
+        // Both fields are documented to be null when no value applies, so an
+        // explicit null stays null instead of failing or inventing a default.
+        "fiatBasePriceId" | "demoModeChangeableAfter" => {
+            if value.is_null() {
+                Some(Value::Null)
+            } else {
+                string()
+            }
+        }
+        "allowPrivateServers"
+        | "isMeshTextureApiAccessAllowed"
+        | "isRewardedOnDemandAdsAllowed"
+        | "isArchived"
+        | "isFriendsOnly"
+        | "isForSale"
+        | "isStudioAccessToApisAllowed"
+        | "isForSaleInFiat"
+        | "demoModeEnabled" => boolean(),
+        "privateServerPrice" | "price" => integer(),
+        "universeAvatarType" => enum_in(&[1, 2, 3]),
+        "universeScaleType"
+        | "universeAnimationType"
+        | "universeCollisionType"
+        | "universeBodyType"
+        | "universeJointPositioningType" => enum_in(&[1, 2]),
+        "genre" => enum_in(&(0..=14).collect::<Vec<_>>()),
+        "fiatModerationStatus" => enum_in(ENUM_INT32),
+        "playableDevices" => device_list(),
+        "audiences" => audience_list(),
+        _ => None,
+    }
+}
+
+fn valid_id(id: u64) -> bool {
+    (1..=i64::MAX as u64).contains(&id)
+}
+
+/// Owner namespaces are reported as an integer enum or its name. Anything else
+/// is contradictory metadata, not an ownership claim.
+fn owner_kind(value: &serde_json::Value) -> Option<&'static str> {
+    match value {
+        serde_json::Value::Number(_) => value.as_u64().and_then(|n| match n {
+            1 => Some("User"),
+            2 => Some("Group"),
+            _ => None,
+        }),
+        serde_json::Value::String(text) => match text.as_str() {
+            "User" => Some("User"),
+            "Group" => Some("Group"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) struct Api<T: Transport> {
     pub transport: T,
     cookie: SessionCookie,
@@ -113,6 +218,14 @@ impl<T: Transport> Api<T> {
         guard: &mut TrafficGuard<C>,
     ) -> Result<R, AppError> {
         let request = Request::new(url, self.cookie.header()?)?;
+        self.send(request, guard)
+    }
+
+    fn send<R: DeserializeOwned, C: Clock>(
+        &mut self,
+        request: Request,
+        guard: &mut TrafficGuard<C>,
+    ) -> Result<R, AppError> {
         guard.reserve()?;
         let response = self.transport.send(request)?;
         Self::decode(&response)
@@ -268,7 +381,7 @@ impl<T: Transport> Api<T> {
             Url::parse("https://users.roblox.com/v1/users/authenticated").unwrap(),
             guard,
         )?;
-        if user.id == 0 || user.name.is_empty() {
+        if !valid_id(user.id) || user.name.is_empty() {
             return Err(AppError::network(
                 "invalid_identity",
                 "The authenticated-user response was not recognized.",
@@ -280,9 +393,10 @@ impl<T: Transport> Api<T> {
     pub fn experiences<C: Clock>(
         &mut self,
         options: ListOptions<'_>,
+        user: u64,
         guard: &mut TrafficGuard<C>,
     ) -> Result<Collection, AppError> {
-        self.collection(options, None, guard)
+        self.collection(options, None, Some(user), guard)
     }
 
     pub fn groups<C: Clock>(
@@ -309,6 +423,20 @@ impl<T: Transport> Api<T> {
             .unwrap(),
             guard,
         )?;
+        // Authenticated Group and Role IDs are signed int64 in the published
+        // schema. The Guest role is the only documented role ID of zero.
+        if groups.data.iter().any(|entry| {
+            !valid_id(entry.group.id)
+                || entry.group.name.is_empty()
+                || entry.role.id > i64::MAX as u64
+                || (entry.role.id == 0 && entry.role.rank != 0)
+                || entry.role.name.is_empty()
+        }) {
+            return Err(AppError::network(
+                "invalid_response",
+                "A group or role entry was outside the signed 64-bit contract.",
+            ));
+        }
         Ok(groups.data)
     }
 
@@ -319,16 +447,18 @@ impl<T: Transport> Api<T> {
         group: Option<u64>,
         guard: &mut TrafficGuard<C>,
     ) -> Result<(), AppError> {
-        let info: serde_json::Value = self.read(
+        // The published universe metadata route accepts the anonymous security
+        // alternative, so the session cookie is not attached to this read.
+        let request = Request::universe_metadata(
             Url::parse(&format!(
                 "https://develop.roblox.com/v1/universes/{universe}"
             ))
             .unwrap(),
-            guard,
         )?;
+        let info: serde_json::Value = self.send(request, guard)?;
         let (kind, owner) = group.map(|id| ("Group", id)).unwrap_or(("User", user));
         if info["id"].as_u64() != Some(universe)
-            || info["creatorType"].as_str() != Some(kind)
+            || info.get("creatorType").and_then(owner_kind) != Some(kind)
             || info["creatorTargetId"].as_u64() != Some(owner)
         {
             return Err(AppError::new(
@@ -362,7 +492,9 @@ impl<T: Transport> Api<T> {
             ));
         }
         // Positive projection from the published UniverseSettingsResponse schema.
-        // Unknown future fields, including any unexpected secret field, are not echoed.
+        // Each field is typed here, so a wrong-typed value or nested object stops
+        // the read instead of being echoed. Unknown future fields, including any
+        // unexpected secret field, are not copied.
         const FIELDS: &[&str] = &[
             "id",
             "name",
@@ -392,13 +524,19 @@ impl<T: Transport> Api<T> {
             "demoModeEnabled",
             "demoModeChangeableAfter",
         ];
-        let settings: serde_json::Map<String, serde_json::Value> = FIELDS
-            .iter()
-            .filter_map(|key| {
-                raw.get(*key)
-                    .map(|value| ((*key).to_owned(), value.clone()))
-            })
-            .collect();
+        let mut settings = serde_json::Map::new();
+        for key in FIELDS {
+            let Some(value) = raw.get(*key) else {
+                continue;
+            };
+            let projected = settings_field(key, value).ok_or_else(|| {
+                AppError::network(
+                    "invalid_response",
+                    "The configuration response did not match the published field types. No raw value is printed.",
+                )
+            })?;
+            settings.insert((*key).to_owned(), projected);
+        }
         let mut output = crate::dashboard::links(universe, group);
         output["settings"] = serde_json::Value::Object(settings);
         Ok(output)
@@ -410,25 +548,52 @@ impl<T: Transport> Api<T> {
         options: ListOptions<'_>,
         guard: &mut TrafficGuard<C>,
     ) -> Result<Collection, AppError> {
-        self.collection(options, Some(group), guard)
+        self.collection(options, Some(group), None, guard)
+    }
+
+    /// Owner metadata of a returned row has to agree with the selected
+    /// collection. A missing or contradictory owner is not labelled as owned.
+    fn owner_matches(universe: &Universe, group: Option<u64>, user: Option<u64>) -> bool {
+        let Some(kind) = universe.creator_type.as_ref().and_then(owner_kind) else {
+            return false;
+        };
+        let expected = if group.is_some() { "Group" } else { "User" };
+        let target = group.or(user);
+        kind == expected
+            && target.is_some()
+            && universe.creator_target_id == target
+            && valid_id(universe.id)
     }
 
     fn collection<C: Clock>(
         &mut self,
         options: ListOptions<'_>,
         group: Option<u64>,
+        user: Option<u64>,
         guard: &mut TrafficGuard<C>,
     ) -> Result<Collection, AppError> {
-        if !["10", "25", "50", "100"].contains(&options.limit) {
+        let limit: usize = if ["10", "25", "50", "100"].contains(&options.limit) {
+            options.limit.parse().unwrap_or(0)
+        } else {
             return Err(AppError::new(
                 "invalid_limit",
                 "Page size must be 10, 25, 50, or 100.",
                 "Use a supported page size. This does not raise the request budget.",
             ));
+        };
+        if let Some(owner) = group.or(user)
+            && !valid_id(owner)
+        {
+            return Err(AppError::new(
+                "invalid_identity",
+                "The selected collection owner is outside the signed 64-bit contract.",
+                "Stop. No collection request was sent.",
+            ));
         }
         let mut experiences = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen = HashSet::new();
+        let mut seen_ids = HashSet::new();
         loop {
             let mut url = match group {
                 Some(id) => Url::parse(&format!(
@@ -450,11 +615,30 @@ impl<T: Transport> Api<T> {
                 }
             }
             let page: Page = self.read(url, guard)?;
+            // An oversized page is a malformed response, not a longer collection.
+            if page.data.len() > limit {
+                return Err(AppError::network(
+                    "invalid_response",
+                    "An experience page was larger than the requested limit.",
+                ));
+            }
             for universe in page.data {
                 if universe.id == 0 || universe.name.is_empty() {
                     return Err(AppError::network(
                         "invalid_response",
                         "An experience entry was not recognized.",
+                    ));
+                }
+                if !Self::owner_matches(&universe, group, user) {
+                    return Err(AppError::network(
+                        "invalid_response",
+                        "A returned experience did not identify the selected collection owner.",
+                    ));
+                }
+                if !seen_ids.insert(universe.id) {
+                    return Err(AppError::network(
+                        "invalid_response",
+                        "The same Universe appeared more than once in the collection.",
                     ));
                 }
                 experiences.push(Experience {
@@ -568,10 +752,14 @@ mod tests {
         }
     }
 
-    fn page(id: u64, next: Option<&str>) -> HttpResponse {
+    fn owned_page(owner: (&str, u64), id: u64, next: Option<&str>) -> HttpResponse {
         response(
-            json!({ "data": [{ "id": id, "name": "synthetic experience", "rootPlaceId": 2, "isActive": false, "privacyType": "Private" }], "nextPageCursor": next }),
+            json!({ "data": [{ "id": id, "name": "synthetic experience", "rootPlaceId": 2, "isActive": false, "privacyType": "Private", "creatorType": owner.0, "creatorTargetId": owner.1 }], "nextPageCursor": next }),
         )
+    }
+
+    fn page(id: u64, next: Option<&str>) -> HttpResponse {
+        owned_page(("User", 1), id, next)
     }
 
     fn api(replies: Vec<HttpResponse>) -> Api<FakeTransport> {
@@ -676,7 +864,7 @@ mod tests {
     fn group_selection_uses_the_verified_group_route_and_explicit_scope() {
         let root = tempfile::tempdir().unwrap();
         let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
-        let mut api = api(vec![page(1, None)]);
+        let mut api = api(vec![owned_page(("Group", 42), 1, None)]);
         let output = api
             .group_experiences(
                 42,
@@ -874,6 +1062,7 @@ mod tests {
                     archived: true,
                     limit: "25",
                 },
+                1,
                 &mut guard,
             )
             .unwrap();
@@ -908,6 +1097,7 @@ mod tests {
                     archived: false,
                     limit: "100",
                 },
+                1,
                 &mut guard,
             )
             .unwrap();
@@ -927,6 +1117,7 @@ mod tests {
                     archived: false,
                     limit: "100",
                 },
+                1,
                 &mut guard,
             )
             .unwrap_err();
@@ -949,11 +1140,238 @@ mod tests {
                     archived: false,
                     limit: "100",
                 },
+                1,
                 &mut guard,
             )
             .unwrap_err();
         assert_eq!(error.code, "traffic_budget_exhausted");
         assert_eq!(api.transport.requests.len(), 5);
+    }
+
+    #[test]
+    fn authenticated_identity_and_group_ids_use_the_signed_contract() {
+        let max = i64::MAX as u64;
+        for (id, ok) in [
+            (max, true),
+            (1, true),
+            (0, false),
+            (max + 1, false),
+            (u64::MAX, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+            let mut api = api(vec![response(json!({ "id": id, "name": "synthetic" }))]);
+            let result = api.whoami(&mut guard);
+            assert_eq!(result.is_ok(), ok, "{id}");
+            if !ok {
+                assert_eq!(result.unwrap_err().code, "invalid_identity");
+            }
+            assert_eq!(api.transport.requests.len(), 1);
+        }
+        for (group, role, rank, ok) in [
+            (max, max, 1, true),
+            (42, 0, 0, true),
+            (42, 0, 1, false),
+            (max + 1, 1, 1, false),
+            (42, u64::MAX, 1, false),
+            (0, 1, 1, false),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+            let mut api = api(vec![response(json!({"data":[{
+                "group": {"id": group, "name": "Synthetic"},
+                "role": {"id": role, "name": "Synthetic role", "rank": rank}
+            }]}))]);
+            let result = api.groups(1, &mut guard);
+            assert_eq!(result.is_ok(), ok, "{group}/{role}/{rank}");
+            if !ok {
+                assert_eq!(result.unwrap_err().code, "invalid_response");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_reject_wrong_typed_allowlisted_fields_without_echoing_nested_values() {
+        let cases = [
+            json!({"id": 77, "name": { "apikeySecret": "synthetic-private-value" }}),
+            json!({"id": 77, "playableDevices": [{ "cookie": "synthetic-private-value" }]}),
+            json!({"id": 77, "audiences": [99]}),
+            json!({"id": 77, "isArchived": "yes"}),
+            json!({"id": 77, "price": null}),
+        ];
+        for settings in cases {
+            let root = tempfile::tempdir().unwrap();
+            let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+            let mut api = api(vec![
+                response(json!({ "id": 77, "creatorType": "Group", "creatorTargetId": 42 })),
+                response(settings),
+            ]);
+            let error = api.settings(77, 1, Some(42), &mut guard).unwrap_err();
+            assert_eq!(error.code, "invalid_response");
+            assert!(
+                !serde_json::to_string(&error)
+                    .unwrap()
+                    .contains("synthetic-private-value")
+            );
+        }
+        // A valid typed response with nullable and enum values still projects.
+        let root = tempfile::tempdir().unwrap();
+        let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut api = api(vec![
+            response(json!({ "id": 77, "creatorType": "User", "creatorTargetId": 1 })),
+            response(json!({
+                "id": 77, "name": "Synthetic", "genre": 0, "playableDevices": [1, 3],
+                "audiences": [4], "fiatBasePriceId": null, "demoModeChangeableAfter": null,
+                "playableDevicesSecret": "must-not-appear"
+            })),
+        ]);
+        let output = api.settings(77, 1, None, &mut guard).unwrap();
+        assert_eq!(output["settings"]["playableDevices"], json!([1, 3]));
+        assert_eq!(output["settings"]["audiences"], json!([4]));
+        assert_eq!(output["settings"]["genre"], 0);
+        assert!(output["settings"].get("playableDevicesSecret").is_none());
+    }
+
+    #[test]
+    fn group_experience_collection_rejects_a_different_returned_owner() {
+        for (creator_type, target) in [("Group", 99u64), ("User", 1), ("Group", 42)] {
+            let root = tempfile::tempdir().unwrap();
+            let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+            let mut api = api(vec![response(json!({
+                "data": [{
+                    "id": 77, "name": "Row", "rootPlaceId": 88,
+                    "creatorType": creator_type, "creatorTargetId": target
+                }],
+                "nextPageCursor": null
+            }))]);
+            let result = api.group_experiences(
+                42,
+                ListOptions {
+                    all: false,
+                    archived: false,
+                    limit: "10",
+                },
+                &mut guard,
+            );
+            match (creator_type, target) {
+                ("Group", 42) => assert!(result.is_ok()),
+                _ => assert_eq!(result.unwrap_err().code, "invalid_response"),
+            }
+        }
+        // Missing owner metadata is not reported as group-owned.
+        let root = tempfile::tempdir().unwrap();
+        let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut api = api(vec![response(json!({
+            "data": [{ "id": 77, "name": "Row", "rootPlaceId": 88 }],
+            "nextPageCursor": null
+        }))]);
+        assert_eq!(
+            api.group_experiences(
+                42,
+                ListOptions {
+                    all: false,
+                    archived: false,
+                    limit: "10"
+                },
+                &mut guard,
+            )
+            .unwrap_err()
+            .code,
+            "invalid_response"
+        );
+    }
+
+    #[test]
+    fn experience_collections_reject_oversized_and_duplicated_pages() {
+        let options = || ListOptions {
+            all: false,
+            archived: false,
+            limit: "10",
+        };
+        let rows: Vec<_> = (1..=11)
+            .map(|id| {
+                json!({"id": id, "name": format!("Experience {id}"), "creatorType": "User", "creatorTargetId": 1})
+            })
+            .collect();
+        let root = tempfile::tempdir().unwrap();
+        let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut oversized = api(vec![response(
+            json!({ "data": rows, "nextPageCursor": null }),
+        )]);
+        assert_eq!(
+            oversized
+                .experiences(options(), 1, &mut guard)
+                .unwrap_err()
+                .code,
+            "invalid_response"
+        );
+        // One page that repeats an ID stops without another request.
+        let root = tempfile::tempdir().unwrap();
+        let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut repeated = api(vec![response(json!({
+            "data": [
+                {"id": 77, "name": "First", "creatorType": "User", "creatorTargetId": 1},
+                {"id": 77, "name": "Second", "creatorType": "User", "creatorTargetId": 1}
+            ],
+            "nextPageCursor": "next"
+        }))]);
+        assert_eq!(
+            repeated
+                .experiences(options(), 1, &mut guard)
+                .unwrap_err()
+                .code,
+            "invalid_response"
+        );
+        assert_eq!(repeated.transport.requests.len(), 1);
+        // A duplicate across followed pages stops at the second request.
+        let root = tempfile::tempdir().unwrap();
+        let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut across = api(vec![page(77, Some("next")), page(77, None)]);
+        assert_eq!(
+            across
+                .experiences(
+                    ListOptions {
+                        all: true,
+                        ..options()
+                    },
+                    1,
+                    &mut guard,
+                )
+                .unwrap_err()
+                .code,
+            "invalid_response"
+        );
+        assert_eq!(across.transport.requests.len(), 2);
+        // Valid unique multi-page results still project.
+        let root = tempfile::tempdir().unwrap();
+        let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut unique = api(vec![page(1, Some("next")), page(2, None)]);
+        let collection = unique
+            .experiences(
+                ListOptions {
+                    all: true,
+                    ..options()
+                },
+                1,
+                &mut guard,
+            )
+            .unwrap();
+        assert_eq!(collection.count, 2);
+    }
+
+    #[test]
+    fn public_universe_metadata_read_keeps_owner_checks_without_the_cookie() {
+        let root = tempfile::tempdir().unwrap();
+        let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut api = api(vec![
+            response(json!({ "id": 77, "creatorType": 2, "creatorTargetId": 42 })),
+            response(json!({ "id": 77, "name": "Synthetic", "playableDevices": [1] })),
+        ]);
+        api.settings(77, 1, Some(42), &mut guard).unwrap();
+        assert_eq!(api.transport.records[0]["cookieAttached"], false);
+        assert_eq!(api.transport.records[0]["path"], "/v1/universes/77");
+        // The configuration read stays session-authenticated.
+        assert_eq!(api.transport.records[1]["cookieAttached"], true);
     }
 
     #[test]

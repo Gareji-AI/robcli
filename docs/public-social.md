@@ -99,7 +99,9 @@ or a request body. Host/path/query keys are fixed; duplicate query keys are
 rejected. `includePrivate`, `includeLocked`, notification flags, discovery type,
 `accessFilter` and sort order have fixed values, not arbitrary user overrides.
 `accessFilter` is sent as the published `int32` enum value `2` (public);
-`Public` is not a value in the documented wire contract.
+`Public` is not a value in the documented wire contract. `rob schema` reports the
+same `wireValue: 2` next to the `public` label, so the machine-readable schema
+cannot advertise an undocumented value.
 No Firefox discovery or browser-cookie lookup. The global `--profile` option
 is rejected for all these commands, including offline links.
 

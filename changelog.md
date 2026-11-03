@@ -1,5 +1,88 @@
 # Changelog
 
+## 0.9.0
+
+Fixes the 25 issues open against 0.8.1. No command is removed and no request
+budget is raised; every existing gate, allowlist and no-retry rule is unchanged.
+
+### Responses are validated against the published contracts
+
+- Accept the documented implicit zero exponent on Creator Store
+  `purchasePrice.quantity` (`{ "significand": 17 }`), and keep explicit zero,
+  positive and negative exponents unchanged.
+- Reject a Creator Store search result whose present `assetTypeId` contradicts
+  the requested `searchCategoryType`. A nullable `assetTypeId` stays unknown.
+- Reject a creator-filtered Creator Store or avatar catalog page whose returned
+  creator is a different ID, the opposite namespace, or missing.
+- Validate every present nested Creator Store (`meshId`, `textureId`, preview
+  Asset IDs, creator IDs) and avatar (`creatorTargetId`, `bundledItems[].id`) ID
+  as a positive signed 64-bit value in its own namespace.
+- Validate the authenticated-user, Group and Role IDs as `1..=i64::MAX`, keeping
+  the documented Guest role ID/rank 0. An out-of-range identity is never reported
+  as verified or used for an owner check.
+- Echo no configuration value with the wrong published type: scalars, the
+  documented `int32` enums (`playableDevices`, `audiences`, `genre`, avatar
+  settings), and `int64` prices are validated, and the documented nullable
+  `fiatBasePriceId`/`demoModeChangeableAfter` stay null.
+- Validate `games get` and `games passes` creator IDs as positive signed 64-bit
+  values with an explicit `User`/`Group` namespace. A malformed creator stops
+  before the votes request.
+- Read continuation from the route that owns it: `games passes` uses
+  `nextPageToken` only and `games products` uses `nextPageCursor` only.
+- Reject an experience collection page larger than the requested `limit`, a
+  duplicate Universe ID within or across pages, and a row whose returned
+  `creatorType`/`creatorTargetId` contradicts the selected User/Group collection.
+
+### Credentials and local state
+
+- Send the anonymous `develop.roblox.com/v1/universes/{id}` owner check without
+  the Firefox session cookie. The authenticated-user and configuration reads stay
+  session-backed.
+- Keep the live guard exclusive for its whole lifetime with an OS-level lock on an
+  open handle, not on the `live.lock` pathname. Renaming, unlinking or replacing
+  that pathname no longer admits a second live process, and an old guard deletes
+  only a pathname that still holds its own `pid nonce` marker.
+- Accept only the exact IPv4 loopback address for the owned WebDriver listener. A
+  wildcard `0.0.0.0` bind stops as `driver_endpoint_unverified` before any cookie.
+
+### Local preflight order and reporting
+
+- Reject a whitespace-only analytics chart title offline, before traffic state,
+  Firefox/profile/cookie access, identity requests, driver startup or output
+  reservation. A valid nonblank Unicode title keeps its content.
+- Reserve the CSV destination after the explicit live/browser-consent gates but
+  before traffic state, credentials, identity requests or browser startup.
+- Recheck the bounded Dashboard query contract in every chart-script phase: no
+  unknown key, no duplicate key, and `annotation` absent or exactly `Benchmark`.
+- Report `browserPageLoads: 2` for a non-interactive analytics export (seed plus
+  analytics) and expose `maximumSharedReservations`, which is 5 for both modes.
+- Keep the invoked command and the structural parse failure class in a parse
+  error (`missing required argument`, `unknown argument`, `invalid subcommand`,
+  `invalid value`, `conflicting arguments`, ...) while still never echoing a
+  supplied argument value.
+- Neutralize non-printing C0/C1 control characters in report Markdown and CSV
+  cells before escaping, so an ESC/BEL sequence cannot survive into a file and a
+  leading control character cannot hide a spreadsheet-formula prefix.
+- Select the snapshot's typed ID namespace from the saved `command`
+  (`passId`/`productId`), reject a wrong, both-present or missing ID field, and
+  bound Universe, Pass, Product and Store asset IDs to `1..=i64::MAX`.
+- Accept only explicitly supported snapshot schema versions for `compare` and
+  `report`; an unknown or future `cliVersion` fails before output creation.
+
+### Machine-readable schema
+
+- Report the public creation filter as `wireValue: 2` instead of the undocumented
+  `Public` enum name.
+- Report command-specific output page limits. `games badges` advertises the
+  published 10/25/50/100 sizes; the chart, music, pass and product families stay
+  at 30.
+- Advertise the shipped `macos-x86_64` archive in `rob schema` and in the approved
+  release-target matrix, and drop the stale README note that the Intel archive is
+  still pending.
+
+Approved archive matrix: Windows x86_64 (`.zip`), Linux x86_64 (`.tar.gz`),
+macOS aarch64 (`.tar.gz`), macOS x86_64 (`.tar.gz`).
+
 ## 0.8.1
 
 Distribution-only patch. No CLI behavior, command surface, API contract, or

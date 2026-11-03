@@ -17,18 +17,30 @@ contains these session-authenticated read routes:
 |---|---|---|
 | users.roblox.com | GET /v1/users/authenticated | Fresh account ID |
 | groups.roblox.com | GET /v2/users/{userId}/groups/roles | Groups/roles. Required query is fixed: `includeLocked=false`, `includeNotificationPreferences=false`, `discoveryType=0` |
-| develop.roblox.com | GET /v1/user/universes | Personal collection |
-| develop.roblox.com | GET /v1/groups/{groupId}/universes | Explicit group collection |
-| develop.roblox.com | GET /v1/universes/{universeId} | Owner check |
-| develop.roblox.com | GET /v1/universes/{universeId}/configuration | Read configuration |
+| develop.roblox.com | GET /v1/user/universes | Personal collection. Each row's `creatorType`/`creatorTargetId` must be the verified User |
+| develop.roblox.com | GET /v1/groups/{groupId}/universes | Explicit group collection. Each row's owner must be that Group |
+| develop.roblox.com | GET /v1/universes/{universeId} | Owner check. **Anonymous**: the published contract offers the anonymous security alternative, so no Cookie/CSRF/API-key is attached |
+| develop.roblox.com | GET /v1/universes/{universeId}/configuration | Read configuration (session-authenticated) |
 | thumbnails.roblox.com | GET /v1/games/icons and /v1/games/multiget/thumbnails | Anonymous image metadata. No image bytes |
 | badges.roblox.com | GET /v1/universes/{universeId}/badges | One anonymous public badge page |
 | catalog.roblox.com | GET /v1/bundles/{bundleId}/details | Anonymous bundle composition |
 
 Collection query: `isArchived`, `limit` (10/25/50/100), `sortOrder`, optional
-`cursor`. Universe metadata's `creatorType` and `creatorTargetId` must match the
-explicit selection before configuration is read. The configuration **GET is v1**;
-do not substitute a v2 write route. Output positively projects documented fields.
+`cursor`. A returned page may not exceed the requested `limit`, and a Universe ID
+may occur only once across the whole operation. Every row's `creatorType` and
+`creatorTargetId` must match the selected owner; a missing or contradictory owner
+is an invalid response, never a row labelled `user-owned` or `group-owned`.
+Universe metadata's `creatorType` and `creatorTargetId` must match the explicit
+selection before configuration is read. The configuration **GET is v1**; do not
+substitute a v2 write route.
+
+Output positively projects documented fields with their published types: scalars,
+the documented `int32` enums (`universeAvatarType`, `universeScaleType`,
+`playableDevices`, `audiences`, `genre`, `fiatModerationStatus`, ...), and the
+`int64` prices. A wrong-typed allowlisted field, a nested object where the schema
+declares a scalar or enum array, or an unsupported enum value stops the read as
+`invalid_response`; none of the malformed value is copied into output. The
+documented nullable `fiatBasePriceId` and `demoModeChangeableAfter` stay null.
 
 The public `/analytics-query-api/v1/universes/{universeId}/metrics` route requires
 API-key/OAuth authentication, not the Firefox cookie. That data-plane API belongs
@@ -96,6 +108,13 @@ ran version/help only; subsequent authorized CSV attempts started new owned
 private sessions and ended them on the authentication/navigation stop.
 
 Firefox's own page requests are outside the direct-client five-request quota.
+
+The live guard is exclusive for the full guard lifetime: the OS-level lock is
+taken on an open handle rather than on the `live.lock` pathname, so renaming,
+unlinking or replacing that pathname cannot admit a second live process. On drop,
+the guard removes the pathname only when it still contains the exact
+`pid nonce` marker this guard wrote; a replacement lock is never deleted. A
+non-loopback listener is never accepted as the owned WebDriver endpoint.
 The adapter requires separate browser-page consent and limits navigations/clicks;
 it does not claim a five-HTTP-request limit for a modern web page. Only a newly
 owned private process tree is controlled, with no real-profile cloning/attachment.
@@ -138,7 +157,13 @@ settings reads; URL parameters are not authorization or ownership evidence.
 In interactive mode the original Firefox session establishes the expected user
 but is no longer injected into the new private browser, and the seed navigation
 is omitted. Reservations are initial identity, analytics navigation, manually
-authenticated identity, universe-owner read, one CSV click: five total. The
+authenticated identity, universe-owner read, one CSV click: five total. A
+non-interactive plan reports `browserPageLoads: 2` (seed plus analytics) and
+`maximumSharedReservations: 5`; an interactive plan reports one navigation and
+three direct attempts. The CSV destination is reserved after the explicit live
+and browser-consent gates but before traffic state, Firefox/profile/cookie
+access, identity requests, or browser startup, so a local output failure stays
+local. The
 non-interactive mode instead uses identity, seed, analytics navigation, owner
 read, CSV click: also five. No quota increase, automatic login, retries or
 credential persistence is introduced.
