@@ -715,7 +715,7 @@ fn pid_for_socket_inode(inode: &str) -> Result<u32, AppError> {
 #[cfg(target_os = "macos")]
 fn listener_pids(port: u16) -> Result<Vec<u32>, AppError> {
     let output = std::process::Command::new("lsof")
-        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"])
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpn"])
         .output()
         .map_err(|_| {
             browser_error(
@@ -732,15 +732,27 @@ fn listener_pids(port: u16) -> Result<Vec<u32>, AppError> {
             "Cannot prove which process owns the loopback driver port.",
         ));
     }
+    // `lsof` also reports the bound address. Only an exact `127.0.0.1:<port>`
+    // listener counts: `*:<port>`, `0.0.0.0:<port>` and any other interface are
+    // not loopback-only, so they must never satisfy the ownership check.
+    let expected = format!("127.0.0.1:{port}");
     let mut pids = Vec::new();
+    let mut current: Option<u32> = None;
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         if let Some(pid) = line.strip_prefix('p') {
-            pids.push(pid.trim().parse().map_err(|_| {
+            current = Some(pid.trim().parse().map_err(|_| {
                 browser_error(
                     "driver_endpoint_unverified",
                     "Cannot prove which process owns the loopback driver port.",
                 )
             })?);
+        } else if let Some(name) = line.strip_prefix('n') {
+            if name.trim() != expected {
+                continue;
+            }
+            if let Some(pid) = current {
+                pids.push(pid);
+            }
         }
     }
     Ok(pids)
