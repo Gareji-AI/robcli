@@ -103,8 +103,12 @@ than a projected value. Examples: a Creator Store result whose `assetTypeId`
 contradicts the requested category, a creator-filtered page answered by another
 creator, an experience row whose `creatorType`/`creatorTargetId` disagrees with the
 selected collection, a configuration value whose type is not the published one,
-and any nested ID outside the positive signed 64-bit range. Absent nullable fields
-stay null, and each route reads continuation only from the field it owns.
+a chart or music row field whose published scalar type is violated (an object,
+array or wrong scalar where text, a count or an ID is expected), and any
+projected ID outside the positive signed 64-bit range -- including chart
+`creatorId`, music `albumArtAssetId`, pass/product `iconImageAssetId`, experience
+`rootPlaceId` and API-key `ownerId`. Absent nullable fields stay null, and each
+route reads continuation only from the field it owns.
 
 ### 3. Bounded traffic, not a crawler
 
@@ -351,7 +355,10 @@ rob plan -- analytics export --url <dashboard-url> --chart "Day 1 retention" --o
 ```
 
 It reports `maximumDirectApiAttempts`, `browserPageLoads`, `csvClicks` and
-`maximumSharedReservations`. A non-interactive analytics export truthfully shows
+`maximumSharedReservations`. `placeResolutionExtraAttempts` is the part of
+`maximumDirectApiAttempts` spent resolving `--place`; it is already inside that
+count and inside `maximumSharedReservations`, so a `--place` plan is exactly one
+reservation above the `--universe` plan. A non-interactive analytics export truthfully shows
 two controlled page loads (seed plus analytics) and five total reservations --
 the whole `sharedRunCap` -- while interactive mode shows one navigation and three
 direct attempts.

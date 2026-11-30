@@ -341,6 +341,13 @@ impl<T: Transport> Api<T> {
             }
             let page: KeyPage = self.key_post(false, body, allow_csrf, guard)?;
             for key in page.cloud_auth_info {
+                // `ownerId` is the User or Group ID selected by `ownerType`.
+                if key.owner_id.is_some_and(|id| !valid_id(id)) {
+                    return Err(AppError::network(
+                        "invalid_response",
+                        "An API key entry carried an owner ID outside the positive signed 64-bit range.",
+                    ));
+                }
                 let props = key.cloud_auth_user_configured_properties;
                 keys.push(serde_json::json!({ "id": key.id, "ownerId": key.owner_id, "ownerType": key.owner_type,
                     "name": props.as_ref().and_then(|p| p.name.as_deref()), "isEnabled": props.as_ref().and_then(|p| p.is_enabled),
@@ -623,10 +630,17 @@ impl<T: Transport> Api<T> {
                 ));
             }
             for universe in page.data {
-                if universe.id == 0 || universe.name.is_empty() {
+                if !valid_id(universe.id) || universe.name.is_empty() {
                     return Err(AppError::network(
                         "invalid_response",
                         "An experience entry was not recognized.",
+                    ));
+                }
+                // `rootPlaceId` is an int64 Place ID; an absent one stays null.
+                if universe.root_place_id.is_some_and(|id| !valid_id(id)) {
+                    return Err(AppError::network(
+                        "invalid_response",
+                        "An experience entry carried a root Place ID outside the positive signed 64-bit range.",
                     ));
                 }
                 if !Self::owner_matches(&universe, group, user) {
@@ -1419,6 +1433,92 @@ mod tests {
             let error = api.whoami(&mut guard).unwrap_err();
             assert!(!format!("{error:?}").contains("synthetic-sensitive-body"));
             assert_eq!(api.transport.requests.len(), 1);
+        }
+    }
+
+    #[test]
+    fn key_listing_bounds_the_owner_id() {
+        // #61: `ownerId` is a User/Group ID inside the signed 64-bit contract.
+        let over = i64::MAX as u64 + 1;
+        let listing = |owner: serde_json::Value| {
+            let root = tempfile::tempdir().unwrap();
+            let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+            let mut api = api(vec![response(json!({
+                "cloudAuthInfo": [{"id": "key-id", "ownerId": owner, "ownerType": "User"}],
+                "nextCursor": null
+            }))]);
+            let out = api.keys(None, false, false, &mut guard);
+            (out, api.transport.requests.len())
+        };
+        for owner in [
+            json!(0),
+            json!(over),
+            json!(u64::MAX),
+            json!("1"),
+            json!(1.5),
+        ] {
+            let (out, requests) = listing(owner.clone());
+            let error = out.unwrap_err();
+            assert_eq!(error.code, "invalid_response", "{owner}");
+            assert!(!error.message.contains(&over.to_string()));
+            assert_eq!(requests, 1, "validation must not add a request");
+        }
+        for owner in [json!(i64::MAX), json!(1), json!(null)] {
+            let (out, _) = listing(owner.clone());
+            assert_eq!(out.unwrap()["keys"][0]["ownerId"], owner);
+        }
+    }
+
+    #[test]
+    fn experience_collections_bound_the_root_place_id() {
+        // #61: `rootPlaceId` is an int64 Place ID on both collection routes.
+        let over = i64::MAX as u64 + 1;
+        let collect = |root_place: serde_json::Value, group: bool| {
+            let root = tempfile::tempdir().unwrap();
+            let mut guard = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+            let (creator_type, target) = if group { ("Group", 42) } else { ("User", 1) };
+            let mut api = api(vec![response(json!({
+                "data": [{
+                    "id": 77, "name": "Synthetic", "rootPlaceId": root_place,
+                    "creatorType": creator_type, "creatorTargetId": target
+                }],
+                "nextPageCursor": null
+            }))]);
+            let options = ListOptions {
+                all: false,
+                archived: false,
+                limit: "10",
+            };
+            let out = if group {
+                api.group_experiences(42, options, &mut guard)
+            } else {
+                api.experiences(options, 1, &mut guard)
+            }
+            .map(|collection| serde_json::to_value(&collection).unwrap());
+            (out, api.transport.requests.len())
+        };
+        for group in [false, true] {
+            for root_place in [
+                json!(0),
+                json!(over),
+                json!(u64::MAX),
+                json!("88"),
+                json!(8.5),
+            ] {
+                let (out, requests) = collect(root_place.clone(), group);
+                let error = out.unwrap_err();
+                assert_eq!(error.code, "invalid_response", "{root_place} group={group}");
+                assert!(!error.message.contains(&over.to_string()));
+                assert_eq!(requests, 1, "validation must not add a request");
+            }
+            for root_place in [json!(i64::MAX), json!(88), json!(null)] {
+                let (out, _) = collect(root_place.clone(), group);
+                assert_eq!(
+                    out.unwrap()["experiences"][0]["rootPlaceId"],
+                    root_place,
+                    "group={group}"
+                );
+            }
         }
     }
 }

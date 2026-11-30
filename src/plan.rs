@@ -9,7 +9,9 @@ use crate::traffic::{Clock, MAX_REQUESTS, SystemClock};
 
 struct Budget {
     auth: &'static str,
+    /// Every direct API attempt, including a Place-to-Universe resolution.
     attempts: usize,
+    /// The part of `attempts` spent resolving `--place`; never summed again.
     place_extra: usize,
     routes: Vec<&'static str>,
     browser_pages: usize,
@@ -30,8 +32,10 @@ pub(crate) fn describe(cli: &Cli) -> Result<Value, AppError> {
         "csvClicks": budget.csv_clicks,
         // Direct API attempts, controlled browser actions, and the CSV click all
         // consume the same shared guard, so the totals are reported together.
+        // `placeResolutionExtraAttempts` is a breakdown of
+        // `maximumDirectApiAttempts` (the one Place lookup is already counted
+        // there), so it is never added again.
         "maximumSharedReservations": budget.attempts
-            + budget.place_extra
             + budget.browser_pages
             + budget.csv_clicks,
         "browserAssetsOutsideDirectCap": budget.browser_pages > 0,
@@ -585,6 +589,36 @@ mod tests {
             plan(&["rob", "avatar", "bundle", "--bundle", "77"])["maximumDirectApiAttempts"],
             1
         );
+    }
+
+    #[test]
+    fn place_resolution_is_counted_once_in_shared_reservations() {
+        // #57: `resolve()` reserves the shared guard once, and that attempt is
+        // already inside `maximumDirectApiAttempts`.
+        for (command, universe_total) in [("get", 2), ("music", 1), ("passes", 1), ("products", 1)]
+        {
+            let universe = plan(&["rob", "games", command, "--universe", "77"]);
+            let place = plan(&["rob", "games", command, "--place", "88"]);
+            assert_eq!(universe["placeResolutionExtraAttempts"], 0, "{command}");
+            assert_eq!(place["placeResolutionExtraAttempts"], 1, "{command}");
+            assert_eq!(
+                universe["maximumSharedReservations"], universe_total,
+                "{command}"
+            );
+            assert_eq!(
+                place["maximumSharedReservations"],
+                universe_total + 1,
+                "{command}"
+            );
+            for value in [&universe, &place] {
+                assert_eq!(
+                    value["maximumSharedReservations"], value["maximumDirectApiAttempts"],
+                    "{command}: no browser or CSV reservations"
+                );
+                assert_eq!(value["executes"], false);
+                assert_eq!(value["trafficLockCreated"], false);
+            }
+        }
     }
 
     #[test]

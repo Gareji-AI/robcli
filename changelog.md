@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+Fixes the 7 issues open against 0.9.0 (#55-#61). No request budget is raised
+and no request, retry or fan-out is added for validation.
+
+- `rob report` renders saved `charts games` envelopes again. The render-time
+  check no longer requires a top-level `universeId` that the command never
+  emits; chart rows get the same per-row checks as `rob compare` (signed 64-bit
+  Universe IDs, no duplicates, no verified global rank), so the two commands
+  accept the same snapshots. (#55)
+- `rob compare` validates both `games get` Universe IDs as `1..=i64::MAX`, the
+  bound `report` already applied. (#56)
+- `rob plan` counts the Place resolution once: `placeResolutionExtraAttempts`
+  is a breakdown of `maximumDirectApiAttempts` and is no longer added again to
+  `maximumSharedReservations`. (#57)
+- The live guard never unlinks `live.guard`. Dropping a guard only releases the
+  kernel lock, so a run that locks the file during another guard's teardown can
+  no longer be joined by a third run locking a new inode. (#58)
+- Chart `creatorId`, music `albumArtAssetId` and pass/product
+  `iconImageAssetId` must be `1..=i64::MAX` when present. (#59)
+- Chart and music row fields are projected with their published scalar types
+  (`creatorName`, `creatorType`, `artist`, `album` as text; `minimumAge`,
+  `rank`, `previousRank`, counts and durations as non-negative integers)
+  instead of being copied verbatim. (#60)
+- Experience collection `rootPlaceId` and API-key `ownerId` must be
+  `1..=i64::MAX` when present. (#61)
+
 ## 0.9.0
 
 Fixes the 25 issues open against 0.8.1. No command is removed and no request

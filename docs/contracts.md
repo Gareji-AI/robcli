@@ -113,7 +113,11 @@ The live guard is exclusive for the full guard lifetime: the OS-level lock is
 taken on an open handle rather than on the `live.lock` pathname, so renaming,
 unlinking or replacing that pathname cannot admit a second live process. On drop,
 the guard removes the pathname only when it still contains the exact
-`pid nonce` marker this guard wrote; a replacement lock is never deleted. A
+`pid nonce` marker this guard wrote; a replacement lock is never deleted. The
+kernel lock lives on a separate, persistent `live.guard` file that no guard ever
+unlinks: dropping a guard only releases the lock, so a run that locks the file
+during another guard's teardown can never be joined by a third run locking a
+freshly created inode. A
 non-loopback listener is never accepted as the owned WebDriver endpoint.
 The adapter requires separate browser-page consent and limits navigations/clicks;
 it does not claim a five-HTTP-request limit for a modern web page. Only a newly
