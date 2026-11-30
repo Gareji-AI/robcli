@@ -63,11 +63,17 @@ fn busy() -> AppError {
 /// The guard is an OS-level lock on a separate file handle. The lock belongs to
 /// the open handle, not to the path, so renaming, unlinking or replacing
 /// `live.lock` cannot admit a second live guard: the next acquisition still has
-/// to take this kernel lock. A released lock leaves an empty file behind, which
-/// is not a takeover: the next run locks the same handle and proceeds.
+/// to take this kernel lock.
+///
+/// `live.guard` itself is persistent: no guard ever unlinks it. Another run may
+/// already have opened that same file and locked it the moment this guard
+/// unlocked, so unlinking the pathname afterwards would let a third run create
+/// and lock a second inode while the second still holds the first (#58). Every
+/// acquisition therefore contends for the one file. A released lock leaves an
+/// empty file behind, which is not a takeover: the next run locks the same file
+/// and proceeds.
 struct Exclusive {
     file: File,
-    path: PathBuf,
 }
 
 impl Exclusive {
@@ -82,7 +88,7 @@ impl Exclusive {
         }
         let file = options.open(&path).map_err(|_| busy())?;
         match file.try_lock() {
-            Ok(()) => Ok(Self { file, path }),
+            Ok(()) => Ok(Self { file }),
             Err(_) => {
                 let _ = file.unlock();
                 Err(busy())
@@ -93,10 +99,9 @@ impl Exclusive {
 
 impl Drop for Exclusive {
     fn drop(&mut self) {
+        // Release only. The pathname is never removed, so no later acquisition
+        // can lock a different inode while another guard holds this one.
         let _ = self.file.unlock();
-        // The emptied guard file is removed only when nothing else holds it. A
-        // failure to remove it is harmless: the kernel lock is already gone.
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -499,5 +504,79 @@ pub(crate) mod tests {
         let mut guard = TrafficGuard::acquire(root.path(), clock.clone()).unwrap();
         guard.reserve().unwrap();
         assert_eq!(clock.0.get(), 102000);
+    }
+
+    #[test]
+    fn guard_teardown_never_admits_a_second_guard() {
+        // #58 (b): the old drop unlocked and then unlinked `live.guard`. A run
+        // that locked the file between those steps was joined by a third run
+        // locking a new inode. Emulate that window step by step.
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("live.guard");
+        let old = Exclusive::acquire(root.path()).unwrap();
+        old.file.unlock().unwrap(); // the moment a departing guard unlocks
+        let next = Exclusive::acquire(root.path()).unwrap();
+        drop(old); // the rest of the teardown
+        assert!(
+            path.exists(),
+            "a departing guard must not unlink live.guard"
+        );
+        assert!(
+            matches!(Exclusive::acquire(root.path()), Err(error) if error.code == "live_probe_busy"),
+            "a third run must contend for the file the second run holds"
+        );
+        drop(next);
+        assert!(path.exists());
+        let later = Exclusive::acquire(root.path()).unwrap();
+        drop(later);
+    }
+
+    #[test]
+    fn ordinary_acquire_and_drop_cycles_never_overlap() {
+        // #58 (a): four contenders cycling for a while never observe two live
+        // guards at once.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = Arc::new(tempfile::tempdir().unwrap());
+        let overlaps = Arc::new(AtomicUsize::new(0));
+        let acquired = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let root = Arc::clone(&root);
+            let overlaps = Arc::clone(&overlaps);
+            let acquired = Arc::clone(&acquired);
+            handles.push(std::thread::spawn(move || {
+                let marker = root.path().join("in-use");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+                while std::time::Instant::now() < deadline {
+                    let Ok(guard) = Exclusive::acquire(root.path()) else {
+                        continue;
+                    };
+                    acquired.fetch_add(1, Ordering::SeqCst);
+                    // Finding the marker already present means a second guard.
+                    if OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&marker)
+                        .is_err()
+                    {
+                        overlaps.fetch_add(1, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    let _ = std::fs::remove_file(&marker);
+                    drop(guard);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(acquired.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            overlaps.load(Ordering::SeqCst),
+            0,
+            "two live guards overlapped"
+        );
     }
 }

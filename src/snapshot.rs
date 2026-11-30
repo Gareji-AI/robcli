@@ -83,7 +83,17 @@ fn render_value(value: &Value, format: &RenderFormat) -> Result<String, AppError
     // The typed target of the rendered command is validated too, not only the
     // rows, so a report cannot be produced for an impossible Universe ID.
     match snap.command.as_str() {
-        "charts games" | "games passes" | "games products" | "games get" => {
+        // A chart page has no target Universe: `charts games` emits the Universe
+        // ID only per row. The rows pass the same checks `compare` applies
+        // (signed 64-bit bound, no duplicates, no verified global rank), so both
+        // commands accept exactly the same chart snapshots.
+        "charts games" => {
+            if snap.result["globalRankVerified"] != false {
+                return Err(invalid());
+            }
+            index_items(&snap.result, "universeId")?;
+        }
+        "games passes" | "games products" | "games get" => {
             require_target(&snap.result, "universeId")?;
         }
         _ => {}
@@ -267,8 +277,9 @@ fn compare_charts(before: &Value, after: &Value) -> Result<Value, AppError> {
 }
 
 fn compare_game(before: &Value, after: &Value) -> Result<Value, AppError> {
-    let id = req_u64(before, "universeId")?;
-    if req_u64(after, "universeId")? != id {
+    // The same typed bound `report` applies, so the two commands agree.
+    let id = require_target(before, "universeId")?;
+    if require_target(after, "universeId")? != id {
         return Err(incompatible(
             "Experience snapshots are for different Universe IDs.",
         ));
@@ -1088,5 +1099,161 @@ mod tests {
         );
         assert_eq!(std::fs::read(&src).unwrap(), before);
         assert_eq!(std::fs::read(&out).unwrap(), b"keep");
+    }
+
+    /// An envelope shaped exactly like `Discovery::chart_games` output: the
+    /// Universe ID exists only per row, never as a top-level `result` field.
+    fn chart_games_envelope(items: Value) -> Value {
+        json!({
+            "ok": true, "command": "charts games", "cliVersion": "0.9.0",
+            "data": {"observedAtUnixMs": 1794000000000u64, "result": {
+                "sortId": "top-playing-now", "country": "all", "device": "computer",
+                "requestedPageToken": null, "requestedLimit": 10, "globalRankVerified": false,
+                "items": items,
+                "returnedByApi": 1, "truncatedLocally": false, "omittedFromPage": 0,
+                "nextPageToken": null, "hasMorePages": false, "automaticPagination": false,
+                "detailFanout": false, "snapshotOnly": true
+            }}
+        })
+    }
+
+    #[test]
+    fn report_renders_a_real_chart_games_snapshot_in_both_formats() {
+        // #55: the render-time target check must not require a top-level
+        // `universeId` that `charts games` never emits.
+        let value = chart_games_envelope(json!([{
+            "universeId": 77, "positionInPage": 1, "name": "Synthetic chart experience",
+            "playerCount": 1234, "gameUrl": "https://www.roblox.com/games/88"
+        }]));
+        assert!(value["data"]["result"].get("universeId").is_none());
+        let csv = render_value(&value, &RenderFormat::Csv).unwrap();
+        assert!(
+            csv.contains("1,77,Synthetic chart experience,1234,https://www.roblox.com/games/88"),
+            "{csv}"
+        );
+        let md = render_value(&value, &RenderFormat::Markdown).unwrap();
+        assert!(md.contains("Synthetic chart experience"), "{md}");
+        assert!(md.contains("globalRankVerified=false"), "{md}");
+        assert_eq!(
+            compare_values(&value, &value).unwrap()["diff"]["kind"],
+            "chart-page"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("charts.json");
+        std::fs::write(&src, serde_json::to_vec(&value).unwrap()).unwrap();
+        for (name, format) in [
+            ("charts.csv", RenderFormat::Csv),
+            ("charts.md", RenderFormat::Markdown),
+        ] {
+            let out = root.path().join(name);
+            render_file(&src, &out, format).unwrap();
+            assert!(out.exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn report_and_compare_agree_on_chart_row_ids() {
+        // #55: the row bound is kept, and both commands reject the same files.
+        let row = |id: Value| json!({"universeId": id, "positionInPage": 1, "name": "A"});
+        let over = i64::MAX as u64 + 1;
+        let rejected = [
+            chart_games_envelope(json!([row(json!(0))])),
+            chart_games_envelope(json!([row(json!(over))])),
+            chart_games_envelope(json!([row(json!(u64::MAX))])),
+            chart_games_envelope(json!([row(json!("77"))])),
+            chart_games_envelope(json!([{"positionInPage": 1, "name": "A"}])),
+            chart_games_envelope(json!([row(json!(77)), row(json!(77))])),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        for (index, value) in rejected.iter().enumerate() {
+            assert_eq!(
+                compare_values(value, value).unwrap_err().code,
+                "snapshot_invalid"
+            );
+            for format in [RenderFormat::Csv, RenderFormat::Markdown] {
+                assert_eq!(
+                    render_value(value, &format).unwrap_err().code,
+                    "snapshot_invalid"
+                );
+            }
+            let src = root.path().join(format!("in-{index}.json"));
+            let out = root.path().join(format!("out-{index}.csv"));
+            std::fs::write(&src, serde_json::to_vec(value).unwrap()).unwrap();
+            assert_eq!(
+                render_file(&src, &out, RenderFormat::Csv).unwrap_err().code,
+                "snapshot_invalid"
+            );
+            assert!(!out.exists(), "a rejected snapshot created {out:?}");
+        }
+        // The largest valid row ID and array order independence still work.
+        let valid = chart_games_envelope(json!([row(json!(i64::MAX)), row(json!(1))]));
+        assert!(render_value(&valid, &RenderFormat::Csv).is_ok());
+        assert!(compare_values(&valid, &valid).is_ok());
+        // A snapshot claiming a verified global rank is rejected by both.
+        let mut claimed = chart_games_envelope(json!([row(json!(77))]));
+        claimed["data"]["result"]["globalRankVerified"] = json!(true);
+        assert!(compare_values(&claimed, &claimed).is_err());
+        assert_eq!(
+            render_value(&claimed, &RenderFormat::Csv).unwrap_err().code,
+            "snapshot_invalid"
+        );
+    }
+
+    #[test]
+    fn games_get_comparison_bounds_the_universe_like_report() {
+        // #56: compare and report agree on the typed games get target.
+        let game = |universe: Value| {
+            json!({
+                "ok": true, "command": "games get", "cliVersion": "0.9.0",
+                "data": {"observedAtUnixMs": 1794000000000u64, "result": {
+                    "universeId": universe, "requestedPlaceId": null, "rootPlaceId": 88,
+                    "name": "Synthetic", "playing": 5, "visits": 9, "favorites": 1,
+                    "upVotes": 3, "downVotes": 1, "totalVotes": 4, "likePercent": 75.0
+                }}
+            })
+        };
+        let over = i64::MAX as u64 + 1;
+        for universe in [
+            json!(0),
+            json!(over),
+            json!(u64::MAX),
+            json!("77"),
+            json!(null),
+            json!(7.5),
+        ] {
+            let value = game(universe.clone());
+            let err = compare_values(&value, &value).unwrap_err();
+            assert_eq!(err.code, "snapshot_invalid", "{universe}");
+            assert!(!err.message.contains(&over.to_string()), "{universe}");
+            assert_eq!(
+                render_value(&value, &RenderFormat::Csv).unwrap_err().code,
+                "snapshot_invalid",
+                "{universe}"
+            );
+        }
+        let mut missing = game(json!(77));
+        missing["data"]["result"]
+            .as_object_mut()
+            .unwrap()
+            .remove("universeId");
+        assert_eq!(
+            compare_values(&missing, &missing).unwrap_err().code,
+            "snapshot_invalid"
+        );
+
+        // The valid comparison and the same-Universe requirement still hold.
+        let before = game(json!(i64::MAX));
+        let mut after = game(json!(i64::MAX));
+        after["data"]["result"]["playing"] = json!(8);
+        let diff = compare_values(&before, &after).unwrap();
+        assert_eq!(diff["diff"]["universeId"], json!(i64::MAX));
+        assert_eq!(diff["diff"]["playing"]["delta"], 3);
+        assert!(render_value(&before, &RenderFormat::Csv).is_ok());
+        let other = game(json!(78));
+        assert_eq!(
+            compare_values(&game(json!(77)), &other).unwrap_err().code,
+            "snapshot_incompatible"
+        );
     }
 }

@@ -398,12 +398,33 @@ fn positive(v: &Value, key: &str) -> Result<u64, AppError> {
 fn field(v: &Value, key: &str) -> Value {
     v.get(key).cloned().unwrap_or(Value::Null)
 }
-fn select(v: &Value, keys: &[&str]) -> Value {
+
+/// The published scalar type of an allowlisted row field.
+#[derive(Clone, Copy)]
+enum Scalar {
+    /// A JSON string.
+    Text,
+    /// A non-negative JSON integer (counts, ranks, ages, durations).
+    Count,
+    /// A typed resource ID inside the positive signed 64-bit contract.
+    Id,
+}
+
+/// Project allowlisted row fields with their published scalar types. An absent
+/// or `null` field stays `null`; a nested object/array, a wrong scalar type or
+/// an out-of-range ID stops the read as a sanitized `bad_reply` that never
+/// echoes the value. Nothing is copied verbatim.
+fn project(v: &Value, fields: &[(&str, Scalar)]) -> Result<Value, AppError> {
     let mut card = json!({});
-    for k in keys {
-        card[*k] = field(v, k);
+    for (key, scalar) in fields {
+        card[*key] = match scalar {
+            Scalar::Text => opt_string(v, key)?.map(Value::from),
+            Scalar::Count => count(v, key)?.map(Value::from),
+            Scalar::Id => opt_id(v, key)?.map(Value::from),
+        }
+        .unwrap_or(Value::Null);
     }
-    card
+    Ok(card)
 }
 
 #[derive(Deserialize)]
@@ -713,18 +734,19 @@ impl<T: Transport> Discovery<T> {
             let name = opt_string(row, "name")?
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(bad_reply)?;
-            let mut card = select(
+            let mut card = project(
                 row,
                 &[
-                    "playerCount",
-                    "totalUpVotes",
-                    "totalDownVotes",
-                    "minimumAge",
-                    "creatorName",
-                    "creatorType",
-                    "creatorId",
+                    ("playerCount", Scalar::Count),
+                    ("totalUpVotes", Scalar::Count),
+                    ("totalDownVotes", Scalar::Count),
+                    ("minimumAge", Scalar::Count),
+                    ("creatorName", Scalar::Text),
+                    ("creatorType", Scalar::Text),
+                    // A User or Group ID.
+                    ("creatorId", Scalar::Id),
                 ],
-            );
+            )?;
             let (votes, percent) =
                 like_percent(count(row, "totalUpVotes")?, count(row, "totalDownVotes")?)?;
             count(row, "playerCount")?;
@@ -846,6 +868,13 @@ impl<T: Transport> Discovery<T> {
                 )
             };
             if !valid_id(item) {
+                return Err(bad_reply());
+            }
+            // The icon is an Image Asset ID; an absent icon stays null.
+            if card["iconImageAssetId"]
+                .as_u64()
+                .is_some_and(|icon| !valid_id(icon))
+            {
                 return Err(bad_reply());
             }
             if !seen.insert(item) {
@@ -1037,18 +1066,19 @@ fn music_page(v: &Value, limit: u32, experience: bool) -> Result<Value, AppError
         if !seen.insert(id) {
             return Err(bad_reply());
         }
-        let mut card = select(
+        let mut card = project(
             row,
             &[
-                "title",
-                "artist",
-                "album",
-                "albumArtAssetId",
-                "duration",
-                "rank",
-                "previousRank",
+                ("title", Scalar::Text),
+                ("artist", Scalar::Text),
+                ("album", Scalar::Text),
+                // The cover image's Asset ID.
+                ("albumArtAssetId", Scalar::Id),
+                ("duration", Scalar::Count),
+                ("rank", Scalar::Count),
+                ("previousRank", Scalar::Count),
             ],
-        );
+        )?;
         opt_string(row, "title")?
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(bad_reply)?;
@@ -1735,5 +1765,165 @@ mod tests {
                 .unwrap()
                 .contains("badges.roblox.com/v1/universes/77/badges")
         );
+    }
+
+    fn chart_row(extra: Value) -> Value {
+        let mut row = json!({
+            "universeId": 77, "rootPlaceId": 88, "name": "Chart game", "playerCount": 1,
+            "totalUpVotes": 3, "totalDownVotes": 1
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            row[key] = value.clone();
+        }
+        row
+    }
+
+    fn chart_once(row: Value) -> (Result<Value, AppError>, usize) {
+        let root = tempfile::tempdir().unwrap();
+        let mut g = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut c = fake(vec![json!({"sortId": "top", "games": [row]})]);
+        let out = c.chart_games(&chart(), "top", 1, &mut g);
+        (out, c.transport.records.len())
+    }
+
+    fn music_once(row: Value, experience: bool) -> (Result<Value, AppError>, usize) {
+        let root = tempfile::tempdir().unwrap();
+        let mut g = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut c = fake(vec![json!({"songs": [row]})]);
+        let out = if experience {
+            c.music(&target(), 10, &mut g)
+        } else {
+            c.top_music(&page(), &mut g)
+        };
+        (out, c.transport.records.len())
+    }
+
+    fn commerce_once(passes: bool, icon: Value) -> (Result<Value, AppError>, usize) {
+        let body = if passes {
+            json!({"gamePasses": [{"id": 5, "name": "Synthetic", "displayIconImageAssetId": icon}]})
+        } else {
+            json!({"developerProducts": [{"ProductId": 5, "Name": "Synthetic", "IconImageAssetId": icon}]})
+        };
+        let root = tempfile::tempdir().unwrap();
+        let mut g = TrafficGuard::acquire(root.path(), FakeClock::default()).unwrap();
+        let mut c = fake(vec![body]);
+        let out = c.commerce(&target(), &page(), passes, &mut g);
+        (out, c.transport.records.len())
+    }
+
+    fn rejected(out: Result<Value, AppError>, requests: usize, secret: &str) {
+        let error = out.unwrap_err();
+        assert_eq!(error.code, "discovery_response_invalid");
+        assert!(!error.message.contains(secret), "{}", error.message);
+        assert_eq!(requests, 1, "validation must not add a request");
+    }
+
+    #[test]
+    fn chart_music_and_commerce_row_ids_stay_inside_the_signed_contract() {
+        // #59: every typed resource ID these rows project is 1..=i64::MAX.
+        let over = i64::MAX as u64 + 1;
+        let bad_ids = [
+            json!(0),
+            json!(over),
+            json!(u64::MAX),
+            json!("77"),
+            json!(7.5),
+            json!(-1),
+        ];
+        for id in &bad_ids {
+            let (out, n) = chart_once(chart_row(json!({"creatorId": id})));
+            rejected(out, n, &over.to_string());
+            for experience in [false, true] {
+                let row = json!({"assetId": 77, "title": "Synthetic", "albumArtAssetId": id});
+                let (out, n) = music_once(row, experience);
+                rejected(out, n, &over.to_string());
+            }
+            for passes in [true, false] {
+                let (out, n) = commerce_once(passes, id.clone());
+                rejected(out, n, &over.to_string());
+            }
+        }
+        // i64::MAX is the largest valid ID, and an absent/null ID stays null.
+        for id in [json!(i64::MAX), json!(null)] {
+            let (out, _) = chart_once(chart_row(json!({"creatorId": id})));
+            assert_eq!(out.unwrap()["items"][0]["creatorId"], id);
+            for experience in [false, true] {
+                let row = json!({"assetId": 77, "title": "Synthetic", "albumArtAssetId": id});
+                let (out, _) = music_once(row, experience);
+                assert_eq!(out.unwrap()["items"][0]["albumArtAssetId"], id);
+            }
+            for passes in [true, false] {
+                let (out, _) = commerce_once(passes, id.clone());
+                assert_eq!(out.unwrap()["items"][0]["iconImageAssetId"], id);
+            }
+        }
+        let (out, _) = chart_once(chart_row(json!({})));
+        assert_eq!(out.unwrap()["items"][0]["creatorId"], Value::Null);
+    }
+
+    #[test]
+    fn chart_and_music_rows_project_published_scalar_types() {
+        // #60: a nested value or a wrong scalar type is never copied.
+        for extra in [
+            json!({"creatorName": {"nested": ["private-synthetic-value"]}}),
+            json!({"creatorName": ["private-synthetic-value"]}),
+            json!({"creatorName": 7}),
+            json!({"creatorType": 7}),
+            json!({"creatorType": true}),
+            json!({"minimumAge": "x"}),
+            json!({"minimumAge": 12.5}),
+            json!({"minimumAge": {"a": 1}}),
+            json!({"playerCount": "1"}),
+        ] {
+            let (out, n) = chart_once(chart_row(extra.clone()));
+            rejected(out, n, "private-synthetic-value");
+        }
+        for extra in [
+            json!({"artist": {"a": "private-synthetic-value"}}),
+            json!({"artist": 1}),
+            json!({"album": [1]}),
+            json!({"album": false}),
+            json!({"rank": {"a": 1}}),
+            json!({"rank": "1"}),
+            json!({"previousRank": true}),
+            json!({"previousRank": -2}),
+            json!({"duration": "30"}),
+        ] {
+            for experience in [false, true] {
+                let mut row = json!({"assetId": 77, "title": "Synthetic"});
+                for (key, value) in extra.as_object().unwrap() {
+                    row[key] = value.clone();
+                }
+                let (out, n) = music_once(row, experience);
+                rejected(out, n, "private-synthetic-value");
+            }
+        }
+
+        // The valid typed case, with absent nullable fields kept null.
+        let (out, _) = chart_once(chart_row(json!({
+            "creatorName": "Synthetic", "creatorType": "User", "creatorId": 9, "minimumAge": 13
+        })));
+        let card = out.unwrap()["items"][0].clone();
+        assert_eq!(card["creatorName"], "Synthetic");
+        assert_eq!(card["creatorType"], "User");
+        assert_eq!(card["minimumAge"], 13);
+        let (out, _) = chart_once(chart_row(json!({})));
+        let card = out.unwrap()["items"][0].clone();
+        for key in ["creatorName", "creatorType", "minimumAge"] {
+            assert_eq!(card[key], Value::Null, "{key}");
+        }
+        for experience in [false, true] {
+            let row = json!({
+                "assetId": 77, "title": "Synthetic", "artist": "Artist", "album": "Album",
+                "duration": 30, "rank": 1, "previousRank": null
+            });
+            let (out, _) = music_once(row, experience);
+            let card = out.unwrap()["items"][0].clone();
+            assert_eq!(card["artist"], "Artist");
+            assert_eq!(card["album"], "Album");
+            assert_eq!(card["rank"], 1);
+            assert_eq!(card["previousRank"], Value::Null);
+            assert_eq!(card["duration"], 30);
+        }
     }
 }
