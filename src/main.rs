@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod avatar;
 mod browser;
+mod chrome;
 mod cli;
 mod dashboard;
 mod discovery;
@@ -24,8 +25,9 @@ use serde_json::{Value, json};
 
 use crate::api::{Api, ListOptions};
 use crate::cli::{
-    AnalyticsCommand, ApiKeyCommand, AvatarCommand, ChartCommand, Cli, Command, CommunityCommand,
-    DashboardCommand, ExperienceCommand, GameCommand, ReportFormat, StoreCommand, UserCommand,
+    AnalyticsCommand, ApiKeyCommand, AvatarCommand, BrowserChoice, ChartCommand, Cli, Command,
+    CommunityCommand, DashboardCommand, ExperienceCommand, GameCommand, ReportFormat, StoreCommand,
+    UserCommand,
 };
 use crate::error::AppError;
 use crate::traffic::{Clock, SystemClock, TrafficGuard};
@@ -38,15 +40,20 @@ fn failure(command: &str, error: &AppError) -> Value {
     json!({ "ok": false, "command": command, "cliVersion": env!("CARGO_PKG_VERSION"), "summary": error.message, "error": error, "hints": [error.hint] })
 }
 
+/// Account selection flags. Anonymous public commands reject both.
+fn account_flags(cli: &Cli) -> bool {
+    cli.profile.is_some() || cli.browser.is_some()
+}
+
 fn run(cli: Cli) -> Result<Value, AppError> {
     let command = cli.command.label();
     match &cli.command {
         Command::Doctor => {
-            let (firefox, driver) = doctor::local_presence();
+            let (firefox, driver, chrome) = doctor::local_presence();
             return Ok(success(
                 command,
-                "Local tool presence only; Firefox, cookies, and traffic state were not opened",
-                doctor::report(firefox, driver),
+                "Local tool presence only; no browser was connected, and cookies and traffic state were not opened",
+                doctor::report(firefox, driver, chrome),
             ));
         }
         Command::Compare { before, after } => {
@@ -91,6 +98,9 @@ fn run(cli: Cli) -> Result<Value, AppError> {
             if inner.profile.is_none() {
                 inner.profile.clone_from(&cli.profile);
             }
+            if inner.browser.is_none() {
+                inner.browser = cli.browser;
+            }
             return Ok(success(
                 command,
                 "Request plan only; nothing was executed and no traffic lock was created",
@@ -103,11 +113,11 @@ fn run(cli: Cli) -> Result<Value, AppError> {
         &cli.command,
         Command::Users { .. } | Command::Communities { .. }
     ) {
-        if cli.profile.is_some() {
+        if account_flags(&cli) {
             return Err(AppError::new(
                 "social_anonymous_only",
-                "Public profiles and communities do not use a Firefox profile or account.",
-                "Omit --profile. The existing groups list remains a separate authenticated command.",
+                "Public profiles and communities do not use a browser profile or account.",
+                "Omit --profile and --browser. The existing groups list remains a separate authenticated command.",
             ));
         }
         match &cli.command {
@@ -157,11 +167,11 @@ fn run(cli: Cli) -> Result<Value, AppError> {
         }
     }
     if matches!(&cli.command, Command::Charts { .. } | Command::Games { .. }) {
-        if cli.profile.is_some() {
+        if account_flags(&cli) {
             return Err(AppError::new(
                 "discovery_anonymous_only",
-                "Public charts and game reads do not use a Firefox profile or account.",
-                "Omit --profile. No browser credentials are accessed or attached to public discovery.",
+                "Public charts and game reads do not use a browser profile or account.",
+                "Omit --profile and --browser. No browser credentials are accessed or attached to public discovery.",
             ));
         }
         match &cli.command {
@@ -227,11 +237,11 @@ fn run(cli: Cli) -> Result<Value, AppError> {
         command: avatar_command,
     } = &cli.command
     {
-        if cli.profile.is_some() {
+        if account_flags(&cli) {
             return Err(AppError::new(
                 "avatar_anonymous_only",
-                "Avatar catalog discovery does not use a Firefox profile or account.",
-                "Omit --profile. No credentials are looked up or attached to avatar catalog requests.",
+                "Avatar catalog discovery does not use a browser profile or account.",
+                "Omit --profile and --browser. No credentials are looked up or attached to avatar catalog requests.",
             ));
         }
         match avatar_command {
@@ -261,11 +271,11 @@ fn run(cli: Cli) -> Result<Value, AppError> {
         command: store_command,
     } = &cli.command
     {
-        if cli.profile.is_some() {
+        if account_flags(&cli) {
             return Err(AppError::new(
                 "store_anonymous_only",
-                "Creator Store discovery does not use a Firefox profile or account.",
-                "Omit --profile. No browser credentials are accessed or sent by store commands.",
+                "Creator Store discovery does not use a browser profile or account.",
+                "Omit --profile and --browser. No browser credentials are accessed or sent by store commands.",
             ));
         }
         if let StoreCommand::Search(query) = store_command {
@@ -355,11 +365,12 @@ fn run(cli: Cli) -> Result<Value, AppError> {
             json!({
                 "project": "robcli", "binary": "rob", "version": env!("CARGO_PKG_VERSION"),
                 "commands": ["auth check", "whoami", "groups list", "experiences list", "experiences settings", "dashboard links", "analytics export", "apikey list", "apikey create", "store search", "store get", "store link", "avatar search", "avatar link", "avatar bundle", "charts sorts", "charts games", "charts music", "games get", "games icon", "games thumbnails", "games badges", "games music", "games passes", "games products", "users get", "users search", "users communities", "users games", "users link", "communities get", "communities search", "communities roles", "communities games", "communities link", "compare", "report", "doctor", "plan", "schema"],
-                "authentication": { "browser": "firefox", "apiKey": false, "oauth": false, "cookieExport": false,
-                    "creatorStore": "anonymous public GET only; no Cookie, API-key, OAuth, CSRF or Firefox lookup",
-                    "avatarCatalog": "anonymous v2 search GET only; no Cookie, API-key, OAuth, CSRF or Firefox lookup",
-                    "publicDiscovery": "anonymous allowlisted GET only; no Cookie, API-key, OAuth, CSRF or Firefox lookup",
-                    "publicSocial": "anonymous allowlisted GET only; no Cookie, API-key, OAuth, CSRF or Firefox lookup; groups list remains separate" },
+                "authentication": { "browser": "auto: everyday Chrome over DevTools (remote debugging allowed at chrome://inspect/#remote-debugging; permission dialog per connection), then Firefox only when Chrome is not reachable; --browser chrome|firefox selects one; --profile implies Firefox",
+                    "browserFallbackAfterChromeAnswers": false, "apiKey": false, "oauth": false, "cookieExport": false,
+                    "creatorStore": "anonymous public GET only; no Cookie, API-key, OAuth, CSRF or browser lookup",
+                    "avatarCatalog": "anonymous v2 search GET only; no Cookie, API-key, OAuth, CSRF or browser lookup",
+                    "publicDiscovery": "anonymous allowlisted GET only; no Cookie, API-key, OAuth, CSRF or browser lookup",
+                    "publicSocial": "anonymous allowlisted GET only; no Cookie, API-key, OAuth, CSRF or browser lookup; groups list remains separate" },
                 "safety": { "offlineByDefault": true, "liveFlagRequired": true, "readOnlyByDefault": true,
                     "maximumRequestsPerRun": traffic::MAX_REQUESTS, "maximumRequestsPerMinute": traffic::MAX_REQUESTS,
                     "minimumRequestIntervalMs": traffic::MIN_INTERVAL_MS, "automaticRetries": false,
@@ -411,6 +422,9 @@ fn run(cli: Cli) -> Result<Value, AppError> {
                 "scope": "Session-backed Dashboard and explicitly anonymous users/communities/charts/games/Store/avatar discovery. API-key/OAuth authentication stays separate in rbxoc."
             }),
         ));
+    }
+    if cli.browser == Some(BrowserChoice::Chrome) && cli.profile.is_some() {
+        return Err(auth::browser_profile_conflict());
     }
     if !cli.live {
         return Err(AppError::new(
@@ -615,7 +629,7 @@ fn run(cli: Cli) -> Result<Value, AppError> {
         ));
     }
     // The CSV destination is reserved here: after the explicit live and
-    // browser-consent gates, but before traffic state, Firefox/profile/cookie
+    // browser-consent gates, but before traffic state, browser/profile/cookie
     // access, identity requests, or browser startup. An unreservable local path
     // therefore fails without touching a credential or sending a request.
     let mut csv_target = match &export_options {
@@ -654,16 +668,18 @@ fn run(cli: Cli) -> Result<Value, AppError> {
     } else {
         None
     };
-    let session = auth::read_session(
-        &locations.firefox,
+    let session = auth::browser_session(
+        cli.browser,
         cli.profile.as_deref(),
+        &locations,
         SystemClock.now_ms()? / 1000,
     )?;
+    let browser = session.browser;
     let mut api = Api::new(transport::HttpsTransport::new()?, session.cookie);
     let user = api.whoami(&mut guard)?;
     let user_id = user.id;
     let mut data = json!({
-        "browser": "firefox", "profile": session.profile, "readOnly": true,
+        "browser": browser, "profile": session.profile, "readOnly": true,
         "sessionCookieSaved": false, "user": user
     });
     if let Some(options) = export_options {
@@ -700,8 +716,8 @@ fn run(cli: Cli) -> Result<Value, AppError> {
         if *confirm_user != Some(user_id) {
             return Err(AppError::new(
                 "account_confirmation_mismatch",
-                "The Firefox session is not the explicitly confirmed account.",
-                "Stop and select the intended Firefox profile. No key creation request was submitted.",
+                "The browser session is not the explicitly confirmed account.",
+                "Stop and select the intended browser or Firefox profile. No key creation request was submitted.",
             ));
         }
         let spec = prepared_key.as_ref().unwrap();
@@ -811,7 +827,7 @@ fn run(cli: Cli) -> Result<Value, AppError> {
     match cli.command {
         Command::Auth { .. } | Command::Whoami => Ok(success(
             command,
-            "Verified the signed-in Firefox Roblox account",
+            "Verified the signed-in Roblox account from the selected browser",
             data,
         )),
         _ => Err(AppError::new(
@@ -839,7 +855,7 @@ fn invoked_label() -> String {
     while index < argv.len() {
         let token = &argv[index];
         index += 1;
-        if token == "--profile" {
+        if token == "--profile" || token == "--browser" {
             // A global option value is never a subcommand.
             index += 1;
             continue;

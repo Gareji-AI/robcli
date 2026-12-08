@@ -7,7 +7,7 @@ pub(crate) fn any_file(paths: &[PathBuf]) -> bool {
     paths.iter().any(|path| path.is_file())
 }
 
-pub(crate) fn report(firefox_present: bool, driver_present: bool) -> Value {
+pub(crate) fn report(firefox_present: bool, driver_present: bool, chrome_port: bool) -> Value {
     let csv = if cfg!(windows) {
         "windows-only"
     } else {
@@ -19,6 +19,8 @@ pub(crate) fn report(firefox_present: bool, driver_present: bool) -> Value {
         "cliVersion": env!("CARGO_PKG_VERSION"),
         "firefoxExecutablePresent": firefox_present,
         "geckodriverPresent": driver_present,
+        "chromeDevToolsActivePortPresent": chrome_port,
+        "chromeConnected": false,
         "firefoxLaunched": false,
         "geckodriverLaunched": false,
         "cookieDatabaseOpened": false,
@@ -34,7 +36,7 @@ pub(crate) fn report(firefox_present: bool, driver_present: bool) -> Value {
     })
 }
 
-pub(crate) fn local_presence() -> (bool, bool) {
+pub(crate) fn local_presence() -> (bool, bool, bool) {
     let driver_name = if cfg!(windows) {
         "geckodriver.exe"
     } else {
@@ -43,7 +45,19 @@ pub(crate) fn local_presence() -> (bool, bool) {
     (
         any_file(&firefox_candidates()),
         any_file(&driver_candidates(driver_name)) || path_has(driver_name),
+        chrome_dir().is_some_and(|dir| crate::chrome::active_port_present(&dir)),
     )
+}
+
+/// Chrome's standard user data directory. Only `DevToolsActivePort` existence is checked.
+fn chrome_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_path("LOCALAPPDATA").map(|root| root.join("Google/Chrome/User Data"))
+    } else if cfg!(target_os = "macos") {
+        env_path("HOME").map(|home| home.join("Library/Application Support/Google/Chrome"))
+    } else {
+        env_path("HOME").map(|home| home.join(".config/google-chrome"))
+    }
 }
 
 fn path_has(name: &str) -> bool {
@@ -121,8 +135,10 @@ mod tests {
         std::fs::write(&present, b"not-read").unwrap();
         assert!(!any_file(&[missing]));
         assert!(any_file(&[present]));
-        let report = report(false, true);
+        let report = report(false, true, true);
         let text = report.to_string();
+        assert_eq!(report["chromeDevToolsActivePortPresent"], true);
+        assert_eq!(report["chromeConnected"], false);
         assert_eq!(report["firefoxLaunched"], false);
         assert_eq!(report["cookieDatabaseOpened"], false);
         assert_eq!(report["trafficStateOpened"], false);

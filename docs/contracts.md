@@ -43,9 +43,27 @@ declares a scalar or enum array, or an unsupported enum value stops the read as
 documented nullable `fiatBasePriceId` and `demoModeChangeableAfter` stay null.
 
 The public `/analytics-query-api/v1/universes/{universeId}/metrics` route requires
-API-key/OAuth authentication, not the Firefox cookie. That data-plane API belongs
+API-key/OAuth authentication, not the browser session cookie. That data-plane API belongs
 in rbxoc. Discovery of an undocumented Dashboard analytics gateway is not proof
 of its body contract; robcli does not construct or probe that request.
+
+## Session source
+
+Dashboard reads attach one `.ROBLOSECURITY` cookie from the selected browser
+(`--browser auto|chrome|firefox`; `--profile` implies Firefox):
+
+| Browser | How the cookie is read |
+|---|---|
+| Firefox | Read-only SQLite query on the selected profile's `cookies.sqlite`: `.roblox.com`/`roblox.com`, path `/`, no container `originAttributes`, unexpired, exactly one distinct value |
+| Everyday Chrome | [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) over the browser socket that Chrome 144+ writes to `DevToolsActivePort` after remote debugging is allowed at `chrome://inspect/#remote-debugging`. `Target.getTargets` → `Target.attachToTarget` (flatten, a roblox.com tab preferred) → `Network.getCookies` with `urls: ["https://www.roblox.com/"]` → `Target.detachFromTarget`. Same cookie rules; partitioned cookies are not selected |
+
+The Chrome socket must be `ws://127.0.0.1:<port>/devtools/browser/<id>` exactly as
+written in that file. Chrome asks the user for permission on every connection;
+robcli waits up to 60 seconds and maps a rejected handshake to `chrome_refused`.
+`auto` moves on to Firefox only for `chrome_unavailable` (no `DevToolsActivePort`,
+or its port is closed). Any answer from Chrome, including `session_missing` or
+`chrome_refused`, stops the command. The cookie is never saved or printed, and
+the CSV export still injects it into its own private Firefox.
 
 ## Existing chart UI for CSV
 

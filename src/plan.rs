@@ -56,7 +56,7 @@ pub(crate) fn describe(cli: &Cli) -> Result<Value, AppError> {
 }
 
 fn validate(cli: &Cli) -> Result<(), AppError> {
-    if cli.profile.is_some()
+    if (cli.profile.is_some() || cli.browser.is_some())
         && matches!(
             cli.command,
             Command::Users { .. }
@@ -69,8 +69,8 @@ fn validate(cli: &Cli) -> Result<(), AppError> {
     {
         return Err(AppError::new(
             "plan_anonymous_only",
-            "This public command does not accept a Firefox profile.",
-            "Omit --profile. The plan was not executed.",
+            "This public command does not accept a browser or Firefox profile.",
+            "Omit --profile and --browser. The plan was not executed.",
         ));
     }
     match &cli.command {
@@ -255,7 +255,7 @@ fn validate(cli: &Cli) -> Result<(), AppError> {
 
 fn budget(cli: &Cli) -> Result<Budget, AppError> {
     let anonymous = "anonymous";
-    let session = "firefox-session";
+    let session = "browser-session";
     let none = "none";
     let (auth, attempts, place_extra, routes, browser_pages, csv_clicks) = match &cli.command {
         Command::Games {

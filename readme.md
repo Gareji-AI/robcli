@@ -25,11 +25,11 @@ It complements [`rbxoc`](https://github.com/Gareji-AI/rbxoc), rather than replac
 
 | Tool | Main job | Authentication |
 | --- | --- | --- |
-| `robcli` / `rob` | Public discovery and selected Creator Dashboard operations | Anonymous public reads; your Firefox session for Dashboard |
+| `robcli` / `rob` | Public discovery and selected Creator Dashboard operations | Anonymous public reads; your Chrome or Firefox session for Dashboard |
 | `rbxoc` | Roblox Open Cloud operations | API key or OAuth |
 
 `robcli` does not accept API keys, OAuth tokens or raw cookies as authentication
-arguments. Public commands never inspect Firefox. Refused anonymous requests
+arguments. Public commands never inspect a browser. Refused anonymous requests
 never fall back to account credentials.
 
 ## Agent-facing design
@@ -129,10 +129,11 @@ normal assets/XHR are outside the direct-API cap.
 
 ### 4. Credentials stay out of output
 
-Dashboard commands select your desktop Firefox profile, read only the Roblox
-session cookie and use fixed HTTPS destinations. No cookie export, database
-copy or credential logging. `--profile` selects a Firefox profile for Dashboard
-only; anonymous commands reject it instead of silently using that account.
+Dashboard commands read only the Roblox session cookie from your everyday
+Chrome or your desktop Firefox profile and use fixed HTTPS destinations. No
+cookie export, database copy or credential logging. `--browser` and `--profile`
+select the session for Dashboard only; anonymous commands reject them instead of
+silently using that account.
 
 **A session cookie is an account credential.** This is not a way around Roblox
 permissions, login, 2FA or CAPTCHA. Prefer Open Cloud through `rbxoc` where it
@@ -304,8 +305,36 @@ fabricated value.
 
 ### Your Creator Dashboard
 
-Dashboard commands use **your Firefox session**, unlike the anonymous commands
+Dashboard commands use **your browser session**, unlike the anonymous commands
 above. A group selection is per-command, not a browser dropdown change.
+
+#### Choosing the session browser
+
+| `--browser` | Session |
+| --- | --- |
+| `auto` (default) | Everyday Chrome. Firefox only when Chrome is not running with remote debugging allowed |
+| `chrome` | Everyday Chrome only |
+| `firefox` | Firefox only. `--profile <name>` also implies Firefox |
+
+Everyday Chrome (144+) is reached over the DevTools protocol after you allow it
+once at `chrome://inspect/#remote-debugging`. Chrome then writes
+`DevToolsActivePort` in its standard user data directory; robcli reads that
+file, opens the socket on `127.0.0.1` only, attaches to one open tab, asks it for
+the `https://www.roblox.com/` cookies, and detaches. Chrome keeps its own cookie
+encryption: no Chrome cookie file is opened or copied, and Chrome can stay open.
+
+- **Chrome asks for permission on every connection** (one dialog per Dashboard
+  command; robcli waits 60 seconds). While a session is attached, Chrome shows
+  its "controlled by automated test software" bar. A denied dialog stops with
+  `chrome_refused`.
+- **Once Chrome answers, its result stands.** A denied dialog, a missing session
+  or an ambiguous session never falls back to Firefox, so `auto` cannot switch
+  accounts behind your back. Every success reports `browser` (`chrome` or
+  `firefox`) and the verified `user`.
+- With several Chrome profiles open, Chrome decides which one the socket
+  serves. Keep the intended profile open, and check `user` in the output.
+- `--browser chrome` with `--profile` is rejected offline
+  (`browser_profile_conflict`).
 
 | Task | Command |
 | --- | --- |
@@ -327,7 +356,7 @@ User or Group as its owner. A missing or contradictory owner is an invalid
 response, never a row labelled `user-owned`/`group-owned`. Settings are read only
 after that owner check, project each field with its published type, and echo no
 wrong-typed or unexpected value. The universe owner-metadata GET is anonymous: the
-Firefox cookie is attached only to the authenticated-user and configuration reads.
+session cookie is attached only to the authenticated-user and configuration reads.
 
 `apikey create` is an offline plan unless `--apply --live --confirm-user <id>`
 are all supplied with a valid scoped request. Issuance is personal-account only;
@@ -344,8 +373,9 @@ rob compare --before before.json --after after.json
 rob report --input saved.json --output card.md --format markdown
 ```
 
-`doctor` reports whether Firefox and geckodriver exist. It does not return paths,
-open a cookie database, or read traffic state.
+`doctor` reports whether Firefox and geckodriver exist and whether Chrome has
+written `DevToolsActivePort`. It does not return paths, connect to Chrome, open a
+cookie database, or read traffic state.
 
 `plan` counts what a command would consume and does not run it, even when the
 outer command has `--live`:
@@ -419,7 +449,7 @@ Links do not verify existence, open a browser or grant access.
   confirmed stop is WebDriver named-cookie lookup (`404 / no such cookie`), not
   a proven CAPTCHA/2FA block. The owned browser adapter is Windows-only. Offline
   preflight is ordered so a blank chart title or an unreservable CSV path fails
-  before any traffic state, Firefox/profile/cookie read, identity request or
+  before any traffic state, browser/profile/cookie read, identity request or
   driver start, and the owned WebDriver endpoint must be an exact loopback
   listener.
 - API-key issuance is implemented behind explicit gates but has not been
