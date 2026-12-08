@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -8,16 +8,20 @@ use std::path::PathBuf;
     about = "Roblox Dashboard, public profiles, communities, games, charts and catalogs"
 )]
 #[command(
-    after_help = "Offline by default. --live permits one explicitly approved bounded operation.\nUsers, communities, charts, public games, Creator Store and avatar catalog reads are anonymous and never read Firefox credentials. Dashboard operations and the existing groups list use the selected Firefox session.\nPublic discovery performs no purchase, social write, member-roster harvest, media download or creator configuration change. Avatar commands do not apply or save appearance. API-key/OAuth authentication and cookie export are not supported. Key creation is plan-only unless --apply and account confirmation are supplied."
+    after_help = "Offline by default. --live permits one explicitly approved bounded operation.\nUsers, communities, charts, public games, Creator Store and avatar catalog reads are anonymous and never read browser credentials. Dashboard operations and the existing groups list use the selected browser session: everyday Chrome over DevTools (allow remote debugging at chrome://inspect/#remote-debugging; Chrome asks on every connection) or Firefox. --browser auto falls back to Firefox only when Chrome is not running with remote debugging allowed.\nPublic discovery performs no purchase, social write, member-roster harvest, media download or creator configuration change. Avatar commands do not apply or save appearance. API-key/OAuth authentication and cookie export are not supported. Key creation is plan-only unless --apply and account confirmation are supplied."
 )]
 pub(crate) struct Cli {
     /// Explicitly allow one bounded live probe. Never use in a test loop.
     #[arg(long, global = true)]
     pub live: bool,
 
-    /// Dashboard only: select an existing Firefox profile by name, not a cookie value.
+    /// Dashboard only: select an existing Firefox profile by name, not a cookie value. Implies Firefox.
     #[arg(long, global = true)]
     pub profile: Option<String>,
+
+    /// Dashboard only: session browser. auto (default) tries everyday Chrome, then Firefox only if Chrome is not reachable.
+    #[arg(long, global = true, value_enum)]
+    pub browser: Option<BrowserChoice>,
 
     /// Structured output; JSON is also the default.
     #[arg(long, global = true)]
@@ -64,7 +68,7 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: StoreCommand,
     },
-    /// Check the signed-in Firefox account through a read-only API.
+    /// Check the signed-in browser account through a read-only API.
     Auth {
         #[command(subcommand)]
         command: AuthCommand,
@@ -113,7 +117,7 @@ pub(crate) enum Command {
         #[arg(long, value_enum)]
         format: ReportFormat,
     },
-    /// Report whether Firefox and geckodriver exist. Paths and secrets are not returned.
+    /// Report whether Firefox, geckodriver, and Chrome remote debugging exist. Paths and secrets are not returned.
     Doctor,
     /// Describe one command's request budget without executing it.
     Plan {
@@ -500,4 +504,15 @@ pub(crate) enum DashboardCommand {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=9223372036854775807))]
         group: Option<u64>,
     },
+}
+
+/// Where Dashboard commands read the Roblox session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum BrowserChoice {
+    /// Everyday Chrome, then Firefox only when Chrome is not reachable.
+    Auto,
+    /// Everyday Chrome over DevTools only.
+    Chrome,
+    /// Firefox cookie database only.
+    Firefox,
 }

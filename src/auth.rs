@@ -5,13 +5,18 @@ use std::time::Duration;
 
 use reqwest::header::HeaderValue;
 use rusqlite::{Connection, OpenFlags, params};
+use serde::Serialize;
 use zeroize::Zeroizing;
 
+use crate::chrome;
+use crate::cli::BrowserChoice;
 use crate::error::AppError;
 
 #[derive(Debug)]
 pub(crate) struct Locations {
     pub firefox: PathBuf,
+    /// Chrome's standard user data directory, where `DevToolsActivePort` appears.
+    pub chrome: PathBuf,
     pub state: PathBuf,
 }
 
@@ -51,6 +56,7 @@ impl Locations {
         {
             Ok(Self {
                 firefox: env_path("APPDATA")?.join("Mozilla/Firefox"),
+                chrome: env_path("LOCALAPPDATA")?.join("Google/Chrome/User Data"),
                 state: Self::traffic_state()?,
             })
         }
@@ -59,6 +65,7 @@ impl Locations {
             let home = env_path("HOME")?;
             Ok(Self {
                 firefox: home.join("Library/Application Support/Firefox"),
+                chrome: home.join("Library/Application Support/Google/Chrome"),
                 state: Self::traffic_state()?,
             })
         }
@@ -67,6 +74,7 @@ impl Locations {
             let home = env_path("HOME")?;
             Ok(Self {
                 firefox: home.join(".mozilla/firefox"),
+                chrome: home.join(".config/google-chrome"),
                 state: Self::traffic_state()?,
             })
         }
@@ -94,6 +102,11 @@ impl SessionCookie {
         Self::new(value)
     }
 
+    /// Accept only the `.ROBLOSECURITY` value everyday Chrome returned over DevTools.
+    pub fn from_chrome(value: &str) -> Result<Self, AppError> {
+        Self::new(value.to_owned())
+    }
+
     fn new(value: String) -> Result<Self, AppError> {
         let secret = Zeroizing::new(value);
         if secret.is_empty()
@@ -104,7 +117,7 @@ impl SessionCookie {
             return Err(AppError::new(
                 "session_invalid",
                 "The stored session cannot be used as a cookie header.",
-                "Renew the session in Firefox; do not paste it into the terminal.",
+                "Renew the session in the browser; do not paste it into the terminal.",
             ));
         }
         let cookie = Self(secret);
@@ -118,7 +131,7 @@ impl SessionCookie {
             AppError::new(
                 "session_invalid",
                 "The session header is invalid.",
-                "Renew the session in Firefox.",
+                "Renew the session in the browser.",
             )
         })?;
         header.set_sensitive(true);
@@ -131,10 +144,56 @@ impl SessionCookie {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Browser {
+    Chrome,
+    Firefox,
+}
+
 #[derive(Debug)]
 pub(crate) struct Session {
-    pub profile: String,
+    pub browser: Browser,
+    /// Firefox profile name. Chrome serves the profile it chose for remote debugging.
+    pub profile: Option<String>,
     pub cookie: SessionCookie,
+}
+
+/// `--browser chrome` reads everyday Chrome, `--browser firefox` or `--profile` reads
+/// Firefox. `auto` (the default) reads Chrome and falls back to Firefox only when
+/// Chrome is not running with remote debugging allowed. Once Chrome answers, its
+/// result stands: a denied dialog or a missing session never switches browsers or accounts.
+pub(crate) fn browser_session(
+    choice: Option<BrowserChoice>,
+    profile: Option<&str>,
+    locations: &Locations,
+    now_seconds: u64,
+) -> Result<Session, AppError> {
+    let chrome = || {
+        chrome::read_cookie(&locations.chrome, now_seconds).map(|cookie| Session {
+            browser: Browser::Chrome,
+            profile: None,
+            cookie,
+        })
+    };
+    let firefox = || read_session(&locations.firefox, profile, now_seconds);
+    match (choice.unwrap_or(BrowserChoice::Auto), profile) {
+        (BrowserChoice::Chrome, Some(_)) => Err(browser_profile_conflict()),
+        (BrowserChoice::Chrome, None) => chrome(),
+        (BrowserChoice::Firefox, _) | (BrowserChoice::Auto, Some(_)) => firefox(),
+        (BrowserChoice::Auto, None) => match chrome() {
+            Err(error) if error.code == "chrome_unavailable" => firefox(),
+            other => other,
+        },
+    }
+}
+
+pub(crate) fn browser_profile_conflict() -> AppError {
+    AppError::new(
+        "browser_profile_conflict",
+        "--profile selects a Firefox profile and cannot be combined with --browser chrome.",
+        "Use --browser chrome alone, or --profile with --browser firefox. No credential was read.",
+    )
 }
 
 type Section = BTreeMap<String, String>;
@@ -297,7 +356,8 @@ pub(crate) fn read_session(
         ));
     }
     Ok(Session {
-        profile,
+        browser: Browser::Firefox,
+        profile: Some(profile),
         cookie: SessionCookie::new(values.into_iter().next().unwrap())?,
     })
 }
@@ -374,7 +434,8 @@ mod tests {
         let database = root.path().join("main/cookies.sqlite");
         let before = std::fs::read(&database).unwrap();
         let session = read_session(root.path(), None, 1000).unwrap();
-        assert_eq!(session.profile, "main");
+        assert_eq!(session.browser, Browser::Firefox);
+        assert_eq!(session.profile.as_deref(), Some("main"));
         assert_eq!(
             session.cookie.header().unwrap(),
             ".ROBLOSECURITY=synthetic-test-only"
@@ -437,6 +498,85 @@ mod tests {
             "firefox_profile_ambiguous"
         );
         assert!(profile(root.path(), Some("main")).is_ok());
+    }
+
+    fn locations(firefox: &Path, chrome: &Path) -> Locations {
+        Locations {
+            firefox: firefox.to_path_buf(),
+            chrome: chrome.to_path_buf(),
+            state: firefox.join("state"),
+        }
+    }
+
+    /// Chrome answered the handshake with 403, as after a denied permission dialog.
+    fn refusing_chrome(dir: &Path) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(
+            dir.join(chrome::ACTIVE_PORT_FILE),
+            format!(
+                "{}\n/devtools/browser/0a1b\n",
+                listener.local_addr().unwrap().port()
+            ),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn auto_falls_back_to_firefox_only_when_chrome_is_unavailable() {
+        let firefox = fixture();
+        add(
+            firefox.path(),
+            ".ROBLOSECURITY",
+            ".roblox.com",
+            "",
+            "synthetic-test-only",
+            4000000000,
+        );
+        let chrome = tempfile::tempdir().unwrap();
+        let places = locations(firefox.path(), chrome.path());
+
+        let session = browser_session(None, None, &places, 1000).unwrap();
+        assert_eq!(session.browser, Browser::Firefox);
+        let session =
+            browser_session(Some(BrowserChoice::Auto), Some("main"), &places, 1000).unwrap();
+        assert_eq!(session.profile.as_deref(), Some("main"));
+        assert_eq!(
+            browser_session(Some(BrowserChoice::Chrome), None, &places, 1000)
+                .unwrap_err()
+                .code,
+            "chrome_unavailable"
+        );
+        assert_eq!(
+            browser_session(Some(BrowserChoice::Chrome), Some("main"), &places, 1000)
+                .unwrap_err()
+                .code,
+            "browser_profile_conflict"
+        );
+
+        refusing_chrome(chrome.path());
+        for choice in [None, Some(BrowserChoice::Auto), Some(BrowserChoice::Chrome)] {
+            assert_eq!(
+                browser_session(choice, None, &places, 1000)
+                    .unwrap_err()
+                    .code,
+                "chrome_refused"
+            );
+        }
+        let session = browser_session(Some(BrowserChoice::Firefox), None, &places, 1000).unwrap();
+        assert_eq!(session.browser, Browser::Firefox);
     }
 
     #[test]

@@ -685,6 +685,109 @@ fn live_with_a_fake_profile_root_stops_before_transport() {
 }
 
 #[test]
+fn public_commands_reject_a_browser_selection_before_state_or_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    for (args, code) in [
+        (
+            &[
+                "store",
+                "get",
+                "--asset",
+                "77",
+                "--browser",
+                "chrome",
+                "--live",
+            ][..],
+            "store_anonymous_only",
+        ),
+        (
+            &["charts", "games", "--browser", "firefox", "--live"],
+            "discovery_anonymous_only",
+        ),
+        (
+            &[
+                "avatar",
+                "search",
+                "--query",
+                "black",
+                "--browser",
+                "auto",
+                "--live",
+            ],
+            "avatar_anonymous_only",
+        ),
+        (
+            &[
+                "users",
+                "get",
+                "--user",
+                "77",
+                "--browser",
+                "chrome",
+                "--live",
+            ],
+            "social_anonymous_only",
+        ),
+        (
+            &["plan", "--", "charts", "games", "--browser", "chrome"],
+            "plan_anonymous_only",
+        ),
+    ] {
+        let output = run(root.path(), args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(json(&output)["error"]["code"], code, "{args:?}");
+    }
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn chrome_with_a_firefox_profile_conflicts_before_live_or_state() {
+    let root = tempfile::tempdir().unwrap();
+    for args in [
+        &["whoami", "--browser", "chrome", "--profile", "main"][..],
+        &[
+            "groups",
+            "list",
+            "--browser",
+            "chrome",
+            "--profile",
+            "main",
+            "--live",
+        ],
+    ] {
+        let output = run(root.path(), args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert_eq!(
+            json(&output)["error"]["code"],
+            "browser_profile_conflict",
+            "{args:?}"
+        );
+    }
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn chrome_without_remote_debugging_stops_and_auto_moves_on_to_firefox() {
+    let root = tempfile::tempdir().unwrap();
+    let chrome = run(root.path(), &["whoami", "--browser", "chrome", "--live"]);
+    assert_eq!(chrome.status.code(), Some(2));
+    assert_eq!(json(&chrome)["error"]["code"], "chrome_unavailable");
+    // No DevToolsActivePort under the fake LOCALAPPDATA/HOME: auto reaches Firefox.
+    let auto = run(root.path(), &["whoami", "--browser", "auto", "--live"]);
+    assert_eq!(json(&auto)["error"]["code"], "firefox_profile_ambiguous");
+    for entry in walk(root.path()) {
+        assert_ne!(entry.file_name().unwrap(), "traffic.json");
+        assert_ne!(entry.file_name().unwrap(), "live.lock");
+        assert_ne!(entry.file_name().unwrap(), "DevToolsActivePort");
+    }
+    let plan = json(&run(
+        root.path(),
+        &["plan", "--", "whoami", "--browser", "chrome"],
+    ));
+    assert_eq!(plan["ok"], true);
+}
+
+#[test]
 fn parse_failures_keep_the_invoked_command_and_failure_class_without_echoing_values() {
     let root = tempfile::tempdir().unwrap();
     // (argv, expected command label, expected detail)
@@ -733,6 +836,7 @@ fn parse_failures_keep_the_invoked_command_and_failure_class_without_echoing_val
     // A supplied value is never echoed, including through a global option.
     for args in [
         &["--profile", "synthetic-secret-profile", "games", "get"][..],
+        &["--browser", "chrome", "games", "get"],
         &["users", "get", "--user", "synthetic-secret-value"],
         &["gamse", "get", "synthetic-secret-value"],
     ] {

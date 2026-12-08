@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Chrome session
+
+- Dashboard commands can read the Roblox session from your everyday Chrome
+  (144+) over the DevTools protocol, the way spliceclaw does. Allow remote
+  debugging once at `chrome://inspect/#remote-debugging`; robcli reads
+  `DevToolsActivePort`, attaches to one tab on `127.0.0.1`, asks it for the
+  `https://www.roblox.com/` cookies and detaches. No Chrome cookie file is opened
+  or copied, and Chrome's App-Bound Encryption is left alone.
+- New global `--browser auto|chrome|firefox` (Dashboard only). `auto`, the
+  default, reads Chrome and moves on to Firefox only when Chrome is not running
+  with remote debugging allowed (`chrome_unavailable`). A denied permission
+  dialog (`chrome_refused`), a missing or ambiguous session stops instead, so the
+  account never switches silently. `--profile` still implies Firefox;
+  `--browser chrome --profile` fails offline (`browser_profile_conflict`).
+- Successful Dashboard envelopes report `browser: "chrome"|"firefox"`; `profile`
+  is `null` for Chrome. `rob plan` labels session routes `browser-session`
+  instead of `firefox-session`.
+- Anonymous public commands reject `--browser` as they reject `--profile`.
+- `rob doctor` adds `chromeDevToolsActivePortPresent` (existence only) and
+  `chromeConnected: false`.
+
+### Fixes
+
 Fixes the 7 issues open against 0.9.0 (#55-#61). No request budget is raised
 and no request, retry or fan-out is added for validation.
 
