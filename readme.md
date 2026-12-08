@@ -129,7 +129,7 @@ normal assets/XHR are outside the direct-API cap.
 
 ### 4. Credentials stay out of output
 
-Dashboard commands read only the Roblox session cookie from your everyday
+Dashboard commands read only the Roblox session cookie from the resident
 Chrome or your desktop Firefox profile and use fixed HTTPS destinations. No
 cookie export, database copy or credential logging. `--browser` and `--profile`
 select the session for Dashboard only; anonymous commands reject them instead of
@@ -312,27 +312,34 @@ above. A group selection is per-command, not a browser dropdown change.
 
 | `--browser` | Session |
 | --- | --- |
-| `auto` (default) | Everyday Chrome. Firefox only when Chrome is not running with remote debugging allowed |
-| `chrome` | Everyday Chrome only |
+| `auto` (default) | The resident Chrome. Firefox only when nothing answers on its DevTools port |
+| `chrome` | The resident Chrome only |
 | `firefox` | Firefox only. `--profile <name>` also implies Firefox |
 
-Everyday Chrome (144+) is reached over the DevTools protocol after you allow it
-once at `chrome://inspect/#remote-debugging`. Chrome then writes
-`DevToolsActivePort` in its standard user data directory; robcli reads that
-file, opens the socket on `127.0.0.1` only, attaches to one open tab, asks it for
-the `https://www.roblox.com/` cookies, and detaches. Chrome keeps its own cookie
-encryption: no Chrome cookie file is opened or copied, and Chrome can stay open.
+The resident Chrome is the one [fabcli](https://github.com/eiei114/fabcli),
+sfabcli, mixamocli and spliceclaw share: a Chrome started with
+`--remote-debugging-port` and its own `--user-data-dir`. robcli lists its tabs at
+`/json/list`, opens one tab's socket on the same loopback endpoint, and asks it
+for the `https://www.roblox.com/` cookies only. Chrome keeps its own cookie
+encryption: no Chrome file is opened or copied, and nothing is saved.
 
-- **Chrome asks for permission on every connection** (one dialog per Dashboard
-  command; robcli waits 60 seconds). While a session is attached, Chrome shows
-  its "controlled by automated test software" bar. A denied dialog stops with
-  `chrome_refused`.
-- **Once Chrome answers, its result stands.** A denied dialog, a missing session
-  or an ambiguous session never falls back to Firefox, so `auto` cannot switch
-  accounts behind your back. Every success reports `browser` (`chrome` or
-  `firefox`) and the verified `user`.
-- With several Chrome profiles open, Chrome decides which one the socket
-  serves. Keep the intended profile open, and check `user` in the output.
+```powershell
+# Chrome 136+ refuses a debugging port on the default profile, so give it its own directory.
+& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9223 --user-data-dir="$HOME\.chrome-cdp"
+rob auth open --live     # opens https://www.roblox.com/login in that Chrome; sign in by hand
+rob auth check --live
+```
+
+- The endpoint is `http://127.0.0.1:9223` unless `ROBCLI_CDP` names another
+  loopback `http://` address. A non-loopback value fails as `chrome_endpoint_invalid`.
+- **Once Chrome answers, its result stands.** A missing or ambiguous session
+  never falls back to Firefox, so `auto` cannot switch accounts behind your back.
+  Every success reports `browser` (`chrome` or `firefox`) and the verified `user`.
+- `rob auth open --live` only opens one tab for a human sign-in. robcli reads no
+  cookie and sends no Roblox request; `--profile` and `--browser firefox` are
+  rejected (`auth_open_chrome_only`).
+- While the debugging port is open, any local program can drive that Chrome.
+  Close it when you do not need it.
 - `--browser chrome` with `--profile` is rejected offline
   (`browser_profile_conflict`).
 
@@ -373,9 +380,10 @@ rob compare --before before.json --after after.json
 rob report --input saved.json --output card.md --format markdown
 ```
 
-`doctor` reports whether Firefox and geckodriver exist and whether Chrome has
-written `DevToolsActivePort`. It does not return paths, connect to Chrome, open a
-cookie database, or read traffic state.
+`doctor` reports whether Firefox and geckodriver exist and whether something
+listens on the resident Chrome's DevTools port (a TCP connect only). It does not
+return paths, open a DevTools session, open a cookie database, or read traffic
+state.
 
 `plan` counts what a command would consume and does not run it, even when the
 outer command has `--live`:

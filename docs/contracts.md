@@ -55,15 +55,14 @@ Dashboard reads attach one `.ROBLOSECURITY` cookie from the selected browser
 | Browser | How the cookie is read |
 |---|---|
 | Firefox | Read-only SQLite query on the selected profile's `cookies.sqlite`: `.roblox.com`/`roblox.com`, path `/`, no container `originAttributes`, unexpired, exactly one distinct value |
-| Everyday Chrome | [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) over the browser socket that Chrome 144+ writes to `DevToolsActivePort` after remote debugging is allowed at `chrome://inspect/#remote-debugging`. `Target.getTargets` → `Target.attachToTarget` (flatten, a roblox.com tab preferred) → `Network.getCookies` with `urls: ["https://www.roblox.com/"]` → `Target.detachFromTarget`. Same cookie rules; partitioned cookies are not selected |
+| Resident Chrome | [Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) on `ROBCLI_CDP` or `http://127.0.0.1:9223` (loopback `http://` only): `GET /json/list`, one page socket on the same host and port (a roblox.com tab preferred), `Network.getCookies` with `urls: ["https://www.roblox.com/"]`. Same cookie rules; partitioned cookies are not selected |
 
-The Chrome socket must be `ws://127.0.0.1:<port>/devtools/browser/<id>` exactly as
-written in that file. Chrome asks the user for permission on every connection;
-robcli waits up to 60 seconds and maps a rejected handshake to `chrome_refused`.
-`auto` moves on to Firefox only for `chrome_unavailable` (no `DevToolsActivePort`,
-or its port is closed). Any answer from Chrome, including `session_missing` or
-`chrome_refused`, stops the command. The cookie is never saved or printed, and
-the CSV export still injects it into its own private Firefox.
+`auto` moves on to Firefox only for `chrome_unavailable` (nothing answers on the
+DevTools port). Any answer from Chrome, including `session_missing`, stops the
+command. `rob auth open --live` is `PUT /json/new?https://www.roblox.com/login`
+on the same endpoint: one browser tab for a human sign-in, no cookie read and no
+direct Roblox request. The cookie is never saved or printed, and the CSV export
+still injects it into its own private Firefox.
 
 ## Existing chart UI for CSV
 

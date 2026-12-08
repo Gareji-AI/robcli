@@ -4,24 +4,28 @@
 
 ### Chrome session
 
-- Dashboard commands can read the Roblox session from your everyday Chrome
-  (144+) over the DevTools protocol, the way spliceclaw does. Allow remote
-  debugging once at `chrome://inspect/#remote-debugging`; robcli reads
-  `DevToolsActivePort`, attaches to one tab on `127.0.0.1`, asks it for the
-  `https://www.roblox.com/` cookies and detaches. No Chrome cookie file is opened
-  or copied, and Chrome's App-Bound Encryption is left alone.
+- Dashboard commands can read the Roblox session from the resident Chrome that
+  fabcli, sfabcli, mixamocli and spliceclaw share: a Chrome started with
+  `--remote-debugging-port` and its own `--user-data-dir`. robcli lists tabs at
+  `/json/list` on `ROBCLI_CDP` or `http://127.0.0.1:9223` (loopback `http://`
+  only), asks one tab for the `https://www.roblox.com/` cookies with
+  `Network.getCookies`, and saves nothing. No Chrome cookie file is opened or
+  copied, and Chrome's App-Bound Encryption is left alone.
 - New global `--browser auto|chrome|firefox` (Dashboard only). `auto`, the
-  default, reads Chrome and moves on to Firefox only when Chrome is not running
-  with remote debugging allowed (`chrome_unavailable`). A denied permission
-  dialog (`chrome_refused`), a missing or ambiguous session stops instead, so the
-  account never switches silently. `--profile` still implies Firefox;
-  `--browser chrome --profile` fails offline (`browser_profile_conflict`).
+  default, reads Chrome and moves on to Firefox only when nothing answers on the
+  DevTools port (`chrome_unavailable`). A missing or ambiguous session in Chrome
+  stops instead, so the account never switches silently. `--profile` still
+  implies Firefox; `--browser chrome --profile` fails offline
+  (`browser_profile_conflict`).
+- New `rob auth open --live` opens `https://www.roblox.com/login` in the resident
+  Chrome for a manual sign-in (like `fab login`). It reads no cookie and sends no
+  Roblox request; `rob plan` counts one browser page load.
 - Successful Dashboard envelopes report `browser: "chrome"|"firefox"`; `profile`
   is `null` for Chrome. `rob plan` labels session routes `browser-session`
   instead of `firefox-session`.
 - Anonymous public commands reject `--browser` as they reject `--profile`.
-- `rob doctor` adds `chromeDevToolsActivePortPresent` (existence only) and
-  `chromeConnected: false`.
+- `rob doctor` adds `chromeDevToolsListening` (a loopback TCP connect only) and
+  `chromeDevToolsSessionOpened: false`.
 
 ### Fixes
 

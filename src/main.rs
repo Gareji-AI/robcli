@@ -25,9 +25,9 @@ use serde_json::{Value, json};
 
 use crate::api::{Api, ListOptions};
 use crate::cli::{
-    AnalyticsCommand, ApiKeyCommand, AvatarCommand, BrowserChoice, ChartCommand, Cli, Command,
-    CommunityCommand, DashboardCommand, ExperienceCommand, GameCommand, ReportFormat, StoreCommand,
-    UserCommand,
+    AnalyticsCommand, ApiKeyCommand, AuthCommand, AvatarCommand, BrowserChoice, ChartCommand, Cli,
+    Command, CommunityCommand, DashboardCommand, ExperienceCommand, GameCommand, ReportFormat,
+    StoreCommand, UserCommand,
 };
 use crate::error::AppError;
 use crate::traffic::{Clock, SystemClock, TrafficGuard};
@@ -364,8 +364,8 @@ fn run(cli: Cli) -> Result<Value, AppError> {
             "Command schema and safety limits; no credentials were accessed",
             json!({
                 "project": "robcli", "binary": "rob", "version": env!("CARGO_PKG_VERSION"),
-                "commands": ["auth check", "whoami", "groups list", "experiences list", "experiences settings", "dashboard links", "analytics export", "apikey list", "apikey create", "store search", "store get", "store link", "avatar search", "avatar link", "avatar bundle", "charts sorts", "charts games", "charts music", "games get", "games icon", "games thumbnails", "games badges", "games music", "games passes", "games products", "users get", "users search", "users communities", "users games", "users link", "communities get", "communities search", "communities roles", "communities games", "communities link", "compare", "report", "doctor", "plan", "schema"],
-                "authentication": { "browser": "auto: everyday Chrome over DevTools (remote debugging allowed at chrome://inspect/#remote-debugging; permission dialog per connection), then Firefox only when Chrome is not reachable; --browser chrome|firefox selects one; --profile implies Firefox",
+                "commands": ["auth check", "auth open", "whoami", "groups list", "experiences list", "experiences settings", "dashboard links", "analytics export", "apikey list", "apikey create", "store search", "store get", "store link", "avatar search", "avatar link", "avatar bundle", "charts sorts", "charts games", "charts music", "games get", "games icon", "games thumbnails", "games badges", "games music", "games passes", "games products", "users get", "users search", "users communities", "users games", "users link", "communities get", "communities search", "communities roles", "communities games", "communities link", "compare", "report", "doctor", "plan", "schema"],
+                "authentication": { "browser": "auto: the resident Chrome over DevTools (--remote-debugging-port, ROBCLI_CDP or http://127.0.0.1:9223, the browser fabcli shares), then Firefox only when nothing answers there; --browser chrome|firefox selects one; --profile implies Firefox; rob auth open --live opens the Roblox login page in that Chrome",
                     "browserFallbackAfterChromeAnswers": false, "apiKey": false, "oauth": false, "cookieExport": false,
                     "creatorStore": "anonymous public GET only; no Cookie, API-key, OAuth, CSRF or browser lookup",
                     "avatarCatalog": "anonymous v2 search GET only; no Cookie, API-key, OAuth, CSRF or browser lookup",
@@ -426,11 +426,36 @@ fn run(cli: Cli) -> Result<Value, AppError> {
     if cli.browser == Some(BrowserChoice::Chrome) && cli.profile.is_some() {
         return Err(auth::browser_profile_conflict());
     }
+    let auth_open = matches!(
+        &cli.command,
+        Command::Auth {
+            command: AuthCommand::Open
+        }
+    );
+    if auth_open && (cli.profile.is_some() || cli.browser == Some(BrowserChoice::Firefox)) {
+        return Err(AppError::new(
+            "auth_open_chrome_only",
+            "auth open opens the login page in the resident Chrome only.",
+            "Omit --profile and --browser firefox. For Firefox, sign in to Roblox in that Firefox yourself.",
+        ));
+    }
     if !cli.live {
         return Err(AppError::new(
             "live_not_enabled",
             "Offline by default: no browser credentials or Roblox APIs were accessed.",
             "Use --live only for one explicitly approved bounded operation. Use rob schema for offline discovery.",
+        ));
+    }
+    if auth_open {
+        // One browser tab for a human sign-in. No cookie is read and robcli sends
+        // no Roblox request, so no traffic state is touched.
+        let endpoint = chrome::endpoint(std::env::var(chrome::ENDPOINT_ENV).ok().as_deref())?;
+        chrome::open_sign_in(&endpoint)?;
+        return Ok(success(
+            command,
+            "Opened the Roblox login page in the resident Chrome; sign in there, then run rob auth check --live",
+            json!({ "browser": "chrome", "url": chrome::SIGN_IN_URL, "cookieRead": false,
+                "robloxRequestsByRobcli": 0, "browserPageLoads": 1 }),
         ));
     }
     if matches!(
@@ -672,6 +697,7 @@ fn run(cli: Cli) -> Result<Value, AppError> {
         cli.browser,
         cli.profile.as_deref(),
         &locations,
+        std::env::var(chrome::ENDPOINT_ENV).ok().as_deref(),
         SystemClock.now_ms()? / 1000,
     )?;
     let browser = session.browser;

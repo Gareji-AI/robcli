@@ -1,8 +1,8 @@
 use serde_json::{Value, json};
 
 use crate::cli::{
-    AnalyticsCommand, ApiKeyCommand, AvatarCommand, ChartCommand, Cli, Command, CommunityCommand,
-    ExperienceCommand, GameCommand, StoreCommand, UserCommand,
+    AnalyticsCommand, ApiKeyCommand, AuthCommand, AvatarCommand, ChartCommand, Cli, Command,
+    CommunityCommand, ExperienceCommand, GameCommand, StoreCommand, UserCommand,
 };
 use crate::error::AppError;
 use crate::traffic::{Clock, MAX_REQUESTS, SystemClock};
@@ -352,6 +352,9 @@ fn budget(cli: &Cli) -> Result<Budget, AppError> {
             0,
             0,
         ),
+        Command::Auth {
+            command: AuthCommand::Open,
+        } => (none, 0, 0, vec![], 1, 0),
         Command::Auth { .. } | Command::Whoami => (
             session,
             1,

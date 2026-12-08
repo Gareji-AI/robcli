@@ -8,7 +8,7 @@ use std::path::PathBuf;
     about = "Roblox Dashboard, public profiles, communities, games, charts and catalogs"
 )]
 #[command(
-    after_help = "Offline by default. --live permits one explicitly approved bounded operation.\nUsers, communities, charts, public games, Creator Store and avatar catalog reads are anonymous and never read browser credentials. Dashboard operations and the existing groups list use the selected browser session: everyday Chrome over DevTools (allow remote debugging at chrome://inspect/#remote-debugging; Chrome asks on every connection) or Firefox. --browser auto falls back to Firefox only when Chrome is not running with remote debugging allowed.\nPublic discovery performs no purchase, social write, member-roster harvest, media download or creator configuration change. Avatar commands do not apply or save appearance. API-key/OAuth authentication and cookie export are not supported. Key creation is plan-only unless --apply and account confirmation are supplied."
+    after_help = "Offline by default. --live permits one explicitly approved bounded operation.\nUsers, communities, charts, public games, Creator Store and avatar catalog reads are anonymous and never read browser credentials. Dashboard operations and the existing groups list use the selected browser session: the resident Chrome over DevTools (--remote-debugging-port, ROBCLI_CDP or http://127.0.0.1:9223, shared with fabcli; rob auth open --live opens the Roblox login page there) or Firefox. --browser auto falls back to Firefox only when nothing answers on that port.\nPublic discovery performs no purchase, social write, member-roster harvest, media download or creator configuration change. Avatar commands do not apply or save appearance. API-key/OAuth authentication and cookie export are not supported. Key creation is plan-only unless --apply and account confirmation are supplied."
 )]
 pub(crate) struct Cli {
     /// Explicitly allow one bounded live probe. Never use in a test loop.
@@ -19,7 +19,7 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub profile: Option<String>,
 
-    /// Dashboard only: session browser. auto (default) tries everyday Chrome, then Firefox only if Chrome is not reachable.
+    /// Dashboard only: session browser. auto (default) tries the resident Chrome, then Firefox only if Chrome is not reachable.
     #[arg(long, global = true, value_enum)]
     pub browser: Option<BrowserChoice>,
 
@@ -117,7 +117,7 @@ pub(crate) enum Command {
         #[arg(long, value_enum)]
         format: ReportFormat,
     },
-    /// Report whether Firefox, geckodriver, and Chrome remote debugging exist. Paths and secrets are not returned.
+    /// Report whether Firefox and geckodriver exist and the resident Chrome port listens. Paths and secrets are not returned.
     Doctor,
     /// Describe one command's request budget without executing it.
     Plan {
@@ -216,6 +216,9 @@ impl Command {
             Self::Store {
                 command: StoreCommand::Link { .. },
             } => "store link",
+            Self::Auth {
+                command: AuthCommand::Open,
+            } => "auth open",
             Self::Auth { .. } => "auth check",
             Self::Whoami => "whoami",
             Self::Groups { .. } => "groups list",
@@ -454,6 +457,8 @@ pub(crate) enum ApiKeyCommand {
 pub(crate) enum AuthCommand {
     /// Verify account identity; does not export or persist the session cookie.
     Check,
+    /// Open the Roblox login page in the resident Chrome for a manual sign-in. Reads nothing.
+    Open,
 }
 
 #[derive(Debug, Subcommand)]
@@ -509,9 +514,9 @@ pub(crate) enum DashboardCommand {
 /// Where Dashboard commands read the Roblox session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum BrowserChoice {
-    /// Everyday Chrome, then Firefox only when Chrome is not reachable.
+    /// The resident Chrome, then Firefox only when Chrome is not reachable.
     Auto,
-    /// Everyday Chrome over DevTools only.
+    /// The resident Chrome over DevTools only.
     Chrome,
     /// Firefox cookie database only.
     Firefox,

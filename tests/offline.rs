@@ -3,8 +3,12 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+/// Port 1 on loopback is closed: a regression must not reach a developer's resident Chrome.
+const CLOSED_CDP: &str = "http://127.0.0.1:1";
+
 fn run(root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rob"))
+        .env("ROBCLI_CDP", CLOSED_CDP)
         .args(args)
         // Even a regression must not discover the developer's real browser.
         .env("APPDATA", root)
@@ -172,6 +176,7 @@ fn all_discovery_reads_obey_shared_budget_without_browser_paths() {
         &["games", "products", "--universe", "77", "--live"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_rob"))
+            .env("ROBCLI_CDP", CLOSED_CDP)
             .args(args)
             .env_remove("APPDATA")
             .env("LOCALAPPDATA", root.path())
@@ -299,6 +304,7 @@ fn public_people_and_community_reads_share_real_budget_without_firefox_discovery
         &["communities", "games", "--community", "42", "--live"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_rob"))
+            .env("ROBCLI_CDP", CLOSED_CDP)
             .args(args)
             .env_remove("APPDATA")
             .env("LOCALAPPDATA", root.path())
@@ -426,6 +432,7 @@ fn avatar_catalog_shares_budget_without_firefox_paths_or_identity_requests() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_rob"))
+        .env("ROBCLI_CDP", CLOSED_CDP)
         .args(["avatar", "search", "--query", "black", "--live"])
         .env_remove("APPDATA")
         .env("LOCALAPPDATA", root.path())
@@ -487,6 +494,7 @@ fn public_store_uses_the_shared_budget_without_a_firefox_directory_or_appdata() 
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_rob"))
+        .env("ROBCLI_CDP", CLOSED_CDP)
         .args([
             "store", "search", "--type", "audio", "--query", "ambient", "--live",
         ])
@@ -767,24 +775,57 @@ fn chrome_with_a_firefox_profile_conflicts_before_live_or_state() {
 }
 
 #[test]
-fn chrome_without_remote_debugging_stops_and_auto_moves_on_to_firefox() {
+fn unreachable_chrome_stops_chrome_and_auto_moves_on_to_firefox() {
     let root = tempfile::tempdir().unwrap();
     let chrome = run(root.path(), &["whoami", "--browser", "chrome", "--live"]);
     assert_eq!(chrome.status.code(), Some(2));
     assert_eq!(json(&chrome)["error"]["code"], "chrome_unavailable");
-    // No DevToolsActivePort under the fake LOCALAPPDATA/HOME: auto reaches Firefox.
+    // Nothing listens on CLOSED_CDP: auto reaches Firefox under the fake APPDATA/HOME.
     let auto = run(root.path(), &["whoami", "--browser", "auto", "--live"]);
     assert_eq!(json(&auto)["error"]["code"], "firefox_profile_ambiguous");
+    let open = run(root.path(), &["auth", "open", "--live"]);
+    assert_eq!(json(&open)["command"], "auth open");
+    assert_eq!(json(&open)["error"]["code"], "chrome_unavailable");
     for entry in walk(root.path()) {
         assert_ne!(entry.file_name().unwrap(), "traffic.json");
         assert_ne!(entry.file_name().unwrap(), "live.lock");
-        assert_ne!(entry.file_name().unwrap(), "DevToolsActivePort");
     }
     let plan = json(&run(
         root.path(),
         &["plan", "--", "whoami", "--browser", "chrome"],
     ));
     assert_eq!(plan["ok"], true);
+}
+
+#[test]
+fn auth_open_is_live_gated_chrome_only_and_reads_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let offline = run(root.path(), &["auth", "open"]);
+    assert_eq!(json(&offline)["error"]["code"], "live_not_enabled");
+    for args in [
+        &["auth", "open", "--browser", "firefox", "--live"][..],
+        &["auth", "open", "--profile", "main", "--live"],
+    ] {
+        let output = run(root.path(), args);
+        assert_eq!(
+            json(&output)["error"]["code"],
+            "auth_open_chrome_only",
+            "{args:?}"
+        );
+    }
+    let invalid = Command::new(env!("CARGO_BIN_EXE_rob"))
+        .args(["auth", "open", "--live"])
+        .env("ROBCLI_CDP", "http://10.0.0.5:9223")
+        .env("APPDATA", root.path())
+        .env("LOCALAPPDATA", root.path())
+        .env("HOME", root.path())
+        .env("XDG_STATE_HOME", root.path())
+        .output()
+        .unwrap();
+    assert_eq!(json(&invalid)["error"]["code"], "chrome_endpoint_invalid");
+    let plan = json(&run(root.path(), &["plan", "--", "auth", "open"]));
+    assert_eq!(plan["ok"], true);
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
 }
 
 #[test]
@@ -1081,6 +1122,7 @@ fn a_new_process_cannot_bypass_the_shared_minute_budget() {
 fn environment_api_keys_and_raw_cookie_values_are_not_authentication_sources() {
     let root = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_rob"))
+        .env("ROBCLI_CDP", CLOSED_CDP)
         .args(["whoami", "--live"])
         .env("APPDATA", root.path())
         .env("LOCALAPPDATA", root.path())
@@ -1103,6 +1145,7 @@ fn closed_stdout_is_exit_1_for_success_runtime_and_parser_errors() {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
         let status = Command::new(env!("CARGO_BIN_EXE_rob"))
+            .env("ROBCLI_CDP", CLOSED_CDP)
             .args(args)
             .stdout(writer)
             .stderr(std::process::Stdio::null())
